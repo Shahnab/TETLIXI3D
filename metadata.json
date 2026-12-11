@@ -1,0 +1,6 @@
+{
+  "name": "Tết Lì Xì 3D",
+  "description": "Interactive 3D Vietnamese Tết celebration pop-up card with holographic foil shaders and a 500,000 VND lucky money surprise.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
