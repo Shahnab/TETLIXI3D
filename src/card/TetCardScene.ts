@@ -45,6 +45,7 @@ export interface SceneCallbacks {
   initialCustomCharacter?: CustomCharacterConfig | null;
   onOpenStateChange?: (isOpen: boolean) => void;
   onOpenProgressChange?: (progress: number, isOpen: boolean) => void;
+  onBanknoteLoadStateChange?: (state: 'idle' | 'loading' | 'error') => void;
   onUserInteraction?: () => void;
   onWebGLContextLost?: () => void;
   onWebGLContextRestored?: () => void;
@@ -244,6 +245,9 @@ export class TetCardScene {
   private lastTickTime = performance.now();
   private activeArmRig: ArmRig = DEFAULT_ARM_RIG;
   private hasOpenedOnce = false;
+  private pendingOpen = false;
+  private banknoteRequestId = 0;
+  private nextBanknoteDenomination: BanknoteDenominationId | null = null;
 
   // Camera transition state
   private cameraTransitionActive = false;
@@ -340,9 +344,9 @@ export class TetCardScene {
     this.sharedTextures = createSharedCardTextures(this.maxAniso);
     this.sharedBanknoteMaps = createSharedBanknoteMaps(this.maxAniso);
 
-    // Defer banknote image fetch until first interaction or card open so initial closed-card load stays ultra-lean.
     this.currentBanknoteDenomination = this.banknoteRandomizer.next();
     this.banknoteTextures = this.getOrCreateBanknoteTextures(this.currentBanknoteDenomination, false);
+    this.preloadBanknote(this.banknoteTextures);
 
     this.cardTextures = createVariantTextures(
       getCardVariant('ao-dai-hong'),
@@ -410,6 +414,12 @@ export class TetCardScene {
       this.banknoteTextureCache.set(denom, entry);
     }
     return entry;
+  }
+
+  private preloadBanknote(textures: BanknoteTextureSet) {
+    void textures.ensureLoaded().catch((error) => {
+      if (!this.disposed) console.error('Unable to preload banknote artwork:', error);
+    });
   }
 
   private setupLighting() {
@@ -793,7 +803,6 @@ export class TetCardScene {
   private handlePointerDown = (e: PointerEvent) => {
     this.pointerDownPos.x = e.clientX;
     this.pointerDownPos.y = e.clientY;
-    this.banknoteTextures.ensureLoaded();
     this.callbacks.onUserInteraction?.();
   };
 
@@ -923,9 +932,11 @@ export class TetCardScene {
     this.cardTextures.setCustomCharacter(character);
   }
 
-  public setBanknoteDenomination(denomination: BanknoteDenominationId, markInRandomizer = true) {
-    const texSet = this.getOrCreateBanknoteTextures(denomination);
-    texSet.ensureLoaded();
+  public async setBanknoteDenomination(denomination: BanknoteDenominationId, markInRandomizer = true): Promise<boolean> {
+    const requestId = ++this.banknoteRequestId;
+    const texSet = this.getOrCreateBanknoteTextures(denomination, false);
+    await texSet.ensureLoaded();
+    if (this.disposed || requestId !== this.banknoteRequestId) return false;
     if (markInRandomizer) {
       this.banknoteRandomizer.markShown(denomination);
     }
@@ -934,32 +945,51 @@ export class TetCardScene {
     this.sculptedHand.setBanknoteTextures(texSet);
     this.syncDataAttributes();
     this.requestRender();
+    return true;
   }
 
-  public randomizeBanknote(): BanknoteDenominationId {
+  public async randomizeBanknote(): Promise<BanknoteDenominationId> {
     const picked = this.banknoteRandomizer.next();
-    const pickedTex = this.getOrCreateBanknoteTextures(picked);
-    pickedTex.ensureLoaded();
-    this.setBanknoteDenomination(picked, false);
+    await this.setBanknoteDenomination(picked, false);
     return picked;
   }
 
   public toggleOpen() {
+    if (this.pendingOpen) {
+      this.pendingOpen = false;
+      this.banknoteRequestId += 1;
+      this.callbacks.onBanknoteLoadStateChange?.('idle');
+      return;
+    }
     const shouldOpen = this.targetOpenProgress < 0.5;
     if (shouldOpen) {
-      if (!this.hasOpenedOnce) {
+      const denomination = this.hasOpenedOnce
+        ? (this.nextBanknoteDenomination ??= this.banknoteRandomizer.next())
+        : this.currentBanknoteDenomination;
+      const textures = this.getOrCreateBanknoteTextures(denomination, false);
+      this.pendingOpen = true;
+      if (!textures.isLoaded()) this.callbacks.onBanknoteLoadStateChange?.('loading');
+      const requestId = this.banknoteRequestId + 1;
+      void this.setBanknoteDenomination(denomination, false).then((applied) => {
+        if (!applied || !this.pendingOpen) return;
+        this.pendingOpen = false;
         this.hasOpenedOnce = true;
-        this.banknoteTextures.ensureLoaded();
-      } else {
-        this.randomizeBanknote();
-      }
+        this.nextBanknoteDenomination = null;
+        this.callbacks.onBanknoteLoadStateChange?.('idle');
+        this.setTargetOpenProgress(1);
+        this.animateCameraTo('popout');
+      }).catch((error) => {
+        if (this.disposed || !this.pendingOpen || requestId !== this.banknoteRequestId) return;
+        this.pendingOpen = false;
+        console.error('Unable to load banknote artwork:', error);
+        this.callbacks.onBanknoteLoadStateChange?.('error');
+      });
+      return;
     }
-    this.setTargetOpenProgress(shouldOpen ? 1 : 0);
-    if (shouldOpen) {
-      this.animateCameraTo('popout');
-    } else {
-      this.animateCameraTo('front');
-    }
+    this.setTargetOpenProgress(0);
+    this.animateCameraTo('front');
+    this.nextBanknoteDenomination = this.banknoteRandomizer.next();
+    this.preloadBanknote(this.getOrCreateBanknoteTextures(this.nextBanknoteDenomination, false));
   }
 
   public animateCameraTo(presetId: CameraPresetId) {
@@ -1195,6 +1225,7 @@ export class TetCardScene {
 
   public dispose() {
     this.disposed = true;
+    this.banknoteRequestId += 1;
     cancelAnimationFrame(this.frameId);
     clearTimeout(this.frameId);
     if (this.mountSyncRafId) {

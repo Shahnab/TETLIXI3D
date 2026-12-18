@@ -19,7 +19,7 @@ export interface BanknoteTextureSet {
   roughness: number;
   shimmerStrength: number;
   isLoaded: () => boolean;
-  ensureLoaded: () => void;
+  ensureLoaded: () => Promise<void>;
   dispose: () => void;
 }
 
@@ -125,83 +125,89 @@ const DUAL_SHEET_CONFIGS: Record<Exclude<BanknoteDenominationId, '500k'>, DualSh
 /**
  * Resilient cross-browser image loader for static banknote assets:
  * - Omits `crossOrigin` for same-origin relative URLs (`./assets/...`) to avoid Safari/Brave CORS hiccups.
- * - Automatically retries up to 3 times on transient network failures so a note never stays stuck on fallback.
+ * - Retries once on transient network failures.
  */
 function loadBanknoteImage(
   url: string,
   onLoad: (img: HTMLImageElement) => void,
   maxRetries = 1,
-  autoStart = true,
-): { trigger: () => void; cancel: () => void } {
+): { trigger: () => Promise<void>; cancel: () => void } {
   let cancelled = false;
   let loaded = false;
-  let inFlight = false;
-  let attempt = 0;
+  let inFlight: Promise<void> | null = null;
   let retryTimer = 0;
+  let timeout = 0;
+  let currentImage: HTMLImageElement | null = null;
+  let rejectPending: ((error: Error) => void) | null = null;
 
   const isCrossOriginUrl = /^https?:\/\//i.test(url) && typeof window !== 'undefined' && !url.startsWith(window.location.origin);
 
-  const startLoad = () => {
-    if (cancelled || loaded || inFlight) return;
-    inFlight = true;
+  const trigger = (): Promise<void> => {
+    if (cancelled) return Promise.reject(new Error(`Banknote image loading cancelled: ${url}`));
+    if (loaded) return Promise.resolve();
+    if (inFlight) return inFlight;
 
-    const img = new Image();
-    img.decoding = 'async';
-    if (isCrossOriginUrl) {
-      img.crossOrigin = 'anonymous';
-    }
+    inFlight = new Promise<void>((resolve, reject) => {
+      rejectPending = reject;
+      const startLoad = (attempt: number) => {
+        const img = new Image();
+        currentImage = img;
+        img.decoding = 'async';
+        if (isCrossOriginUrl) img.crossOrigin = 'anonymous';
 
-    img.onload = () => {
-      inFlight = false;
-      if (cancelled) return;
-      if ((img.naturalWidth || img.width) > 0 && (img.naturalHeight || img.height) > 0) {
-        loaded = true;
-        onLoad(img);
-      } else {
-        scheduleRetry();
-      }
-    };
+        const clearImage = () => {
+          window.clearTimeout(timeout);
+          img.onload = null;
+          img.onerror = null;
+          currentImage = null;
+        };
+        const fail = () => {
+          clearImage();
+          if (attempt < maxRetries) {
+            retryTimer = window.setTimeout(() => startLoad(attempt + 1), 300);
+          } else {
+            reject(new Error(`Unable to load banknote image: ${url}`));
+          }
+        };
 
-    img.onerror = () => {
-      inFlight = false;
-      if (cancelled) return;
-      scheduleRetry();
-    };
-
-    img.src = url;
-  };
-
-  const scheduleRetry = () => {
-    if (cancelled || loaded || attempt >= maxRetries) return;
-    attempt += 1;
-    retryTimer = window.setTimeout(() => {
-      startLoad();
-    }, 1500);
-  };
-
-  const trigger = () => {
-    if (cancelled || loaded || inFlight) return;
-    if (retryTimer) {
-      window.clearTimeout(retryTimer);
-      retryTimer = 0;
-    }
-    if (attempt >= maxRetries) {
-      attempt = 0;
-    }
-    startLoad();
+        img.onload = () => {
+          clearImage();
+          if (!(img.naturalWidth || img.width) || !(img.naturalHeight || img.height)) {
+            fail();
+            return;
+          }
+          try {
+            onLoad(img);
+            loaded = true;
+            resolve();
+          } catch (error) {
+            reject(error);
+          }
+        };
+        img.onerror = fail;
+        timeout = window.setTimeout(fail, 10000);
+        img.src = url;
+      };
+      startLoad(0);
+    }).finally(() => {
+      inFlight = null;
+      rejectPending = null;
+    });
+    return inFlight;
   };
 
   const cancel = () => {
     cancelled = true;
-    if (retryTimer) {
-      window.clearTimeout(retryTimer);
-      retryTimer = 0;
+    window.clearTimeout(retryTimer);
+    window.clearTimeout(timeout);
+    if (currentImage) {
+      currentImage.onload = null;
+      currentImage.onerror = null;
+      currentImage = null;
     }
+    rejectPending?.(new Error(`Banknote image loading cancelled: ${url}`));
   };
 
-  if (autoStart) {
-    startLoad();
-  }
   return { trigger, cancel };
 }
 
@@ -690,7 +696,6 @@ export function createBanknote500kTextures(
       refreshFront();
     },
     1,
-    autoStart,
   );
 
   const dualLoader = loadBanknoteImage(
@@ -708,7 +713,6 @@ export function createBanknote500kTextures(
       }
     },
     1,
-    autoStart,
   );
 
   const backLoader = loadBanknoteImage(
@@ -722,12 +726,33 @@ export function createBanknote500kTextures(
       onReady?.();
     },
     1,
-    autoStart,
   );
 
   const ownsAuxMaps = !sharedMaps;
   const oviMaskMap = sharedMaps ? sharedMaps.polymerOviMask : createPolymerOviMask(maxAnisotropy);
   const bumpMap = sharedMaps ? sharedMaps.polymerBumpMap : createBanknoteBumpMap(maxAnisotropy, false);
+
+  let ready = false;
+  const ensureLoaded = async () => {
+    if (ready) return;
+    const results = await Promise.allSettled([
+      richFrontLoader.trigger(),
+      dualLoader.trigger(),
+      backLoader.trigger(),
+    ]);
+    if (disposed) throw new Error('Banknote texture loading cancelled');
+    const failures = results.filter((result): result is PromiseRejectedResult => result.status === 'rejected');
+    if (!loadedDualImg && !(loadedRichFront && hasHighResBack)) {
+      throw new AggregateError(failures.map((failure) => failure.reason), 'Unable to load both sides of the 500,000 VND note');
+    }
+    if (failures.length > 0) {
+      console.warn('Some 500,000 VND image sources could not be loaded:', failures.map((failure) => failure.reason));
+    }
+    ready = true;
+  };
+  if (autoStart) {
+    void ensureLoaded().catch((error) => console.error('Unable to preload banknote artwork:', error));
+  }
 
   return {
     denomination: '500k',
@@ -737,12 +762,8 @@ export function createBanknote500kTextures(
     bumpMap,
     roughness: 0.52,
     shimmerStrength: 0.16,
-    isLoaded: () => Boolean(loadedRichFront || loadedDualImg),
-    ensureLoaded: () => {
-      richFrontLoader.trigger();
-      dualLoader.trigger();
-      backLoader.trigger();
-    },
+    isLoaded: () => ready,
+    ensureLoaded,
     dispose: () => {
       disposed = true;
       richFrontLoader.cancel();
@@ -855,7 +876,6 @@ function createDualSheetBanknoteTextures(
       onReady?.();
     },
     1,
-    autoStart,
   );
 
   const ownsAuxMaps = !sharedMaps;
@@ -872,6 +892,11 @@ function createDualSheetBanknoteTextures(
       : sharedMaps.polymerBumpMap
     : createBanknoteBumpMap(maxAnisotropy, isPaper);
 
+  const ensureLoaded = () => loader.trigger();
+  if (autoStart) {
+    void ensureLoaded().catch((error) => console.error('Unable to preload banknote artwork:', error));
+  }
+
   return {
     denomination,
     frontMap,
@@ -881,7 +906,7 @@ function createDualSheetBanknoteTextures(
     roughness: isPaper ? 0.72 : 0.52,
     shimmerStrength: isPaper ? 0.03 : 0.15,
     isLoaded: () => loaded,
-    ensureLoaded: () => loader.trigger(),
+    ensureLoaded,
     dispose: () => {
       disposed = true;
       loader.cancel();

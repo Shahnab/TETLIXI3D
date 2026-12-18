@@ -16,6 +16,7 @@ export default function App() {
   const recoveryAttemptsRef = useRef(0);
   const [sceneKey, setSceneKey] = useState(0);
   const [webglError, setWebglError] = useState(false);
+  const [banknoteLoadState, setBanknoteLoadState] = useState<'idle' | 'loading' | 'error'>('idle');
   const [customName, setCustomName] = useState<string>(() =>
     parseWishNameFromSearch(window.location.search),
   );
@@ -49,12 +50,14 @@ export default function App() {
 
     const audio = new CardAudioController(resolveAssetUrl('assets/song_a4591ffc.mp3'));
     audioRef.current = audio;
+    setBanknoteLoadState('idle');
 
     try {
       const scene = new TetCardScene(mount, {
         initialCustomCharacter: resolveCustomCharacterForName(customNameRef.current),
         onUserInteraction: () => audio.warmUp(),
         onOpenStateChange: (isOpen) => audio.setPlaying(isOpen),
+        onBanknoteLoadStateChange: setBanknoteLoadState,
         onWebGLContextLost: () => {
           scheduleAutoRecovery();
         },
@@ -130,6 +133,17 @@ export default function App() {
         aria-label="Interactive 3D Vietnamese Tết card. Click or tap the card to open or close, drag to rotate, and scroll or pinch to zoom."
         className="relative z-10 h-full w-full cursor-grab active:cursor-grabbing"
       />
+
+      {banknoteLoadState !== 'idle' && (
+        <div
+          role={banknoteLoadState === 'error' ? 'alert' : 'status'}
+          className="pointer-events-none fixed left-1/2 top-6 z-20 w-max max-w-[90%] -translate-x-1/2 rounded-full border border-[#E5C17B]/30 bg-[#2E0B0E]/95 px-5 py-3 text-center text-sm text-[#F9E19F] shadow-lg"
+        >
+          {banknoteLoadState === 'loading'
+            ? 'Preparing your lucky note…'
+            : 'Could not load the lucky note. Tap the card to try again.'}
+        </div>
+      )}
 
       {/* Quiet bottom-left visitor counter for GitHub Pages */}
       <VisitorCounterBadge />
