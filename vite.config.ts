@@ -8,6 +8,9 @@ export default defineConfig(() => {
   return {
     // Relative base ensures dist/ works on GitHub Pages repo subpaths (e.g. /<repo>/) and root domains alike
     base: './',
+    build: {
+      target: ['es2020', 'safari14', 'chrome87', 'edge88'],
+    },
     plugins: [
       react(),
       tailwindcss(),
@@ -29,11 +32,35 @@ export default defineConfig(() => {
           }
         },
       },
+      // Cache hashed static assets in dev preview so reloads hit browser cache instead of preview proxy rate limits
+      {
+        name: 'cache-dev-static-assets',
+        apply: 'serve',
+        configureServer(server) {
+          server.middlewares.use((req, res, next) => {
+            if (req.url && req.url.startsWith('/assets/')) {
+              res.setHeader('Cache-Control', 'public, max-age=86400');
+            }
+            next();
+          });
+        },
+      },
     ],
     resolve: {
       alias: {
         '@': path.resolve(__dirname, '.'),
       },
+    },
+    optimizeDeps: {
+      include: [
+        'react',
+        'react-dom',
+        'react-dom/client',
+        'lucide-react',
+        'three',
+        'three/addons/controls/OrbitControls.js',
+        'three/addons/environments/RoomEnvironment.js',
+      ],
     },
     server: {
       // HMR is disabled in AI Studio via DISABLE_HMR env var.

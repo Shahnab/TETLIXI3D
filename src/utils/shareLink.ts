@@ -37,18 +37,22 @@ export function getDisplayWishName(customName: string): string {
  * repository subpath (e.g. https://<user>.github.io/<repo>/?n=Minh).
  */
 export function buildShareableWishUrl(currentHref: string, customName: string): string {
-  const url = new URL(currentHref);
-  url.searchParams.delete('from');
-  url.searchParams.delete('name');
+  try {
+    const url = new URL(currentHref);
+    url.searchParams.delete('from');
+    url.searchParams.delete('name');
 
-  const cleanName = sanitizeWishName(customName);
-  if (cleanName) {
-    url.searchParams.set('n', cleanName);
-  } else {
-    url.searchParams.delete('n');
+    const cleanName = sanitizeWishName(customName);
+    if (cleanName) {
+      url.searchParams.set('n', cleanName);
+    } else {
+      url.searchParams.delete('n');
+    }
+    url.hash = '';
+    return url.toString();
+  } catch {
+    return currentHref;
   }
-  url.hash = '';
-  return url.toString();
 }
 
 /** Escapes HTML special characters for safe rich-clipboard hyperlink generation */

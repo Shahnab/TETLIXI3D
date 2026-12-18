@@ -10,7 +10,6 @@ import {
   buildShareTitle,
   buildShareableWishUrl,
   getDisplayWishName,
-  parseWishNameFromSearch,
   sanitizeWishName,
 } from '../utils/shareLink';
 
@@ -69,10 +68,15 @@ function formatCompactDisplayUrl(fullUrl: string): string {
   }
 }
 
-export function WishSignatureFooter() {
-  const [customName, setCustomName] = useState<string>(() =>
-    parseWishNameFromSearch(window.location.search),
-  );
+interface WishSignatureFooterProps {
+  customName: string;
+  onCustomNameChange: (nextName: string) => void;
+}
+
+export function WishSignatureFooter({
+  customName,
+  onCustomNameChange,
+}: WishSignatureFooterProps) {
   const [isOpen, setIsOpen] = useState(false);
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
 
@@ -145,7 +149,7 @@ export function WishSignatureFooter() {
 
   const handleNameChange = (value: string) => {
     const nextValue = value.slice(0, MAX_WISH_NAME_LENGTH);
-    setCustomName(nextValue);
+    onCustomNameChange(nextValue);
 
     // Sync compact ?n= query param gently without reloading
     try {
@@ -210,7 +214,7 @@ export function WishSignatureFooter() {
           <div
             role="dialog"
             aria-label="Create your custom Tết wish link"
-            className="mb-3 w-[min(340px,calc(100vw-2rem))] rounded-2xl border border-[#E5C17B]/30 bg-[#220709]/95 p-4 text-[#F6E6C2] shadow-[0_18px_48px_rgba(8,2,2,0.78)] backdrop-blur-md"
+            className="mb-3 w-[min(340px,calc(100vw-2rem))] rounded-2xl border border-[#E5C17B]/30 bg-[#220709]/98 p-4 text-[#F6E6C2] shadow-[0_18px_48px_rgba(8,2,2,0.78)]"
           >
             <div className="mb-3 flex items-center justify-between">
               <h2 className="font-display text-sm font-semibold tracking-[0.06em] text-[#F9E19F]">

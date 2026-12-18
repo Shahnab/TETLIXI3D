@@ -1,6 +1,8 @@
 import * as THREE from 'three';
 import { CardVariantConfig, CardVariantId } from './variants';
 import { resolveAssetUrl } from '../utils/assetUrl';
+import { ArmRig, CARD_HEIGHT, CARD_WIDTH, DEFAULT_ARM_RIG } from './kinematics';
+import { CustomCharacterConfig, NormalizedRect } from './customCharacters';
 
 export interface CardVariantTextureSet {
   coverMap: THREE.CanvasTexture;
@@ -11,6 +13,7 @@ export interface CardVariantTextureSet {
   interiorRightFoilMask: THREE.CanvasTexture;
   backMap: THREE.CanvasTexture;
   sleeveMap: THREE.CanvasTexture;
+  setCustomCharacter: (character: CustomCharacterConfig | null) => void;
   dispose: () => void;
 }
 
@@ -18,11 +21,8 @@ export type VariantTextureCache = Partial<Record<CardVariantId, CardVariantTextu
 
 export interface SharedCardTextures {
   paperBumpMap: THREE.CanvasTexture;
-  linenTableMap: THREE.CanvasTexture;
-  linenBumpMap: THREE.CanvasTexture;
   contactShadowMap: THREE.CanvasTexture;
   popShadowMap: THREE.CanvasTexture;
-  petalMap: THREE.CanvasTexture;
   dispose: () => void;
 }
 
@@ -30,29 +30,59 @@ const CARD_TEX_W = 1024;
 const CARD_TEX_H = 1834;
 const REAL_OPEN_CARD_URL = resolveAssetUrl('assets/1_ccf56cf6.webp');
 
-// Cached decoded reference photo so switching variants never re-fetches
-let cachedRefImage: HTMLImageElement | null = null;
-let refImageCallbacks: Array<(img: HTMLImageElement) => void> = [];
-let refImageLoading = false;
+// Cached decoded card artwork images by resolved URL so switching characters never re-fetches
+const cachedArtworkImages = new Map<string, HTMLImageElement>();
+const artworkImageCallbacks = new Map<string, Array<(img: HTMLImageElement) => void>>();
 
-function loadReferenceCardImage(cb: (img: HTMLImageElement) => void) {
-  if (cachedRefImage) {
-    cb(cachedRefImage);
+function loadCardArtworkImage(url: string, cb: (img: HTMLImageElement) => void) {
+  const existing = cachedArtworkImages.get(url);
+  if (existing) {
+    cb(existing);
     return;
   }
-  refImageCallbacks.push(cb);
-  if (refImageLoading) return;
-  refImageLoading = true;
+  const waiters = artworkImageCallbacks.get(url);
+  if (waiters) {
+    waiters.push(cb);
+    return;
+  }
+  artworkImageCallbacks.set(url, [cb]);
 
-  const img = new Image();
-  img.crossOrigin = 'anonymous';
-  img.onload = () => {
-    cachedRefImage = img;
-    const list = refImageCallbacks;
-    refImageCallbacks = [];
-    for (const fn of list) fn(img);
+  const isCrossOriginUrl =
+    /^https?:\/\//i.test(url) &&
+    typeof window !== 'undefined' &&
+    !url.startsWith(window.location.origin);
+
+  let attempt = 0;
+  const maxRetries = 1;
+
+  const tryLoad = () => {
+    const img = new Image();
+    img.decoding = 'async';
+    if (isCrossOriginUrl) {
+      img.crossOrigin = 'anonymous';
+    }
+    img.onload = () => {
+      cachedArtworkImages.set(url, img);
+      const list = artworkImageCallbacks.get(url) ?? [];
+      artworkImageCallbacks.delete(url);
+      for (const fn of list) fn(img);
+    };
+    img.onerror = () => {
+      if (attempt < maxRetries) {
+        attempt += 1;
+        window.setTimeout(tryLoad, 1500);
+      } else {
+        artworkImageCallbacks.delete(url);
+      }
+    };
+    img.src = url;
   };
-  img.src = REAL_OPEN_CARD_URL;
+
+  tryLoad();
+}
+
+function loadReferenceCardImage(cb: (img: HTMLImageElement) => void) {
+  loadCardArtworkImage(REAL_OPEN_CARD_URL, cb);
 }
 
 /**
@@ -498,7 +528,7 @@ function drawFrontCover(
   if (variant.id === 'ao-dai-hong') {
     // === SIGNATURE COVER FROM VIDEO (cover-aodai.png): Nón Lá + Silk Ribbon + Hoa Đào + "Tết" ===
     ctx.save();
-    ctx.translate(W * 0.5, H * 0.56);
+    ctx.translate(W * 0.5, H * 0.485);
     ctx.rotate(-0.18);
 
     // 1. Flowing peach-gold silk chin strap (quai nón) looping beneath the hat brim!
@@ -536,7 +566,7 @@ function drawFrontCover(
 
     // Mask out hat from strong laser foil so woven palm straw stays warm matte tactile
     fctx.save();
-    fctx.translate(W * 0.5, H * 0.56);
+    fctx.translate(W * 0.5, H * 0.485);
     fctx.rotate(-0.18);
     fctx.fillStyle = '#181818';
     fctx.beginPath();
@@ -733,46 +763,316 @@ function drawFrontCover(
 }
 
 /**
- * Composites the photorealistic Interior Left, Interior Right, and Floral Áo Dài Sleeve
- * directly from the reference image (/assets/1_ccf56cf6.webp)!
+ * Composites ONLY the Interior Left panel (character artwork + feathered sleeve-stub heal + foil mask)
+ * using resolution-independent normalized crop coordinates so any full-card artwork (1024×1024,
+ * 1254×1254, etc.) aligns identically with the 3D popping arm and hinge!
  */
-function compositePhotoFaithfulAoDaiHong(
+const DEFAULT_LEFT_CROP: NormalizedRect = {
+  x: 241 / 1024,
+  y: 380 / 1024,
+  w: 280 / 1024,
+  h: 512 / 1024,
+};
+
+const DEFAULT_SLEEVE_HEAL: NormalizedRect = {
+  x: 0.745,
+  y: 0.405,
+  w: 0.255,
+  h: 0.205,
+};
+
+interface DetectedCharacterArm {
+  armRig: ArmRig;
+  healRect: NormalizedRect;
+  sleeveSrcRect: { x: number; y: number; w: number; h: number };
+}
+
+const detectedArmCache = new Map<string, DetectedCharacterArm>();
+
+function clampNum(v: number, min: number, max: number): number {
+  return Math.max(min, Math.min(max, v));
+}
+
+function percentile(values: number[], p: number): number {
+  if (values.length === 0) return 0;
+  const sorted = [...values].sort((a, b) => a - b);
+  const idx = clampNum(Math.round((sorted.length - 1) * p), 0, sorted.length - 1);
+  return sorted[idx];
+}
+
+/**
+ * Automatically detects the exact painted shoulder socket, armpit seam, sleeve thickness,
+ * flat-sleeve heal region, and sleeve silk fabric sample from ANY custom character card image!
+ * Never runs for the default SHAHNAB character (which uses its untouched exact constants).
+ */
+function detectCharacterArmRig(
+  img: HTMLImageElement,
+  cropSpec: NormalizedRect,
+  character: CustomCharacterConfig,
+): DetectedCharacterArm {
+  const cacheKey = `${character.id}:${cropSpec.x}:${cropSpec.y}:${cropSpec.w}:${cropSpec.h}`;
+  const cached = detectedArmCache.get(cacheKey);
+  if (cached) return cached;
+
+  const srcW = img.naturalWidth || 1024;
+  const srcH = img.naturalHeight || 1024;
+  const cropX = srcW * cropSpec.x;
+  const cropY = srcH * cropSpec.y;
+  const cropW = srcW * cropSpec.w;
+  const cropH = srcH * cropSpec.h;
+
+  // Fast compact offscreen scan (256x458) to locate the painted pink/coral Ao Dai sleeve pixels
+  const W = 256;
+  const H = 458;
+  let data: Uint8ClampedArray | null = null;
+  try {
+    const scanCanvas = document.createElement('canvas');
+    scanCanvas.width = W;
+    scanCanvas.height = H;
+    const sctx = scanCanvas.getContext('2d', { willReadFrequently: true });
+    if (sctx) {
+      sctx.drawImage(img, cropX, cropY, cropW, cropH, 0, 0, W, H);
+      data = sctx.getImageData(0, 0, W, H).data;
+    }
+  } catch {
+    data = null;
+  }
+
+  // Separates pink/rose/coral Ao Dai silk from warm yellow bamboo, dark hair, and dark crimson curtain
+  const isPinkSleevePixel = (x: number, y: number): boolean => {
+    if (!data) return false;
+    const i = (y * W + x) * 4;
+    const r = data[i];
+    const g = data[i + 1];
+    const b = data[i + 2];
+    return r > 165 && b > 52 && r - b > 30 && g - b < 46 && g > 45 && g < 192;
+  };
+
+  const scanColumnBand = (uFrac: number, yMinFrac = 0.36, yMaxFrac = 0.72) => {
+    const x = clampNum(Math.floor(W * uFrac), 0, W - 1);
+    const yStart = Math.floor(H * yMinFrac);
+    const yEnd = Math.floor(H * yMaxFrac);
+    let bestStart = -1;
+    let bestEnd = -1;
+    let curStart = -1;
+    let curEnd = -1;
+    for (let y = yStart; y < yEnd; y++) {
+      if (isPinkSleevePixel(x, y)) {
+        if (curStart === -1 || y - curEnd > 7) {
+          if (curEnd - curStart > bestEnd - bestStart) {
+            bestStart = curStart;
+            bestEnd = curEnd;
+          }
+          curStart = y;
+          curEnd = y;
+        } else {
+          curEnd = y;
+        }
+      }
+    }
+    if (curEnd - curStart > bestEnd - bestStart) {
+      bestStart = curStart;
+      bestEnd = curEnd;
+    }
+    if (bestStart < 0 || bestEnd - bestStart < 14) return null;
+    return { vTop: bestStart / H, vBot: bestEnd / H };
+  };
+
+  // 1. Sample horizontal sleeve corridor across the right half of the panel (u = 0.70..0.95)
+  const tops: number[] = [];
+  const bots: number[] = [];
+  for (const u of [0.7, 0.75, 0.8, 0.85, 0.9, 0.95]) {
+    const band = scanColumnBand(u, 0.36, 0.68);
+    if (band) {
+      tops.push(band.vTop);
+      bots.push(band.vBot);
+    }
+  }
+
+  // Fallback to default Shahnab vertical span if a future character wears a completely non-pink outfit
+  const vTop = tops.length >= 2 ? percentile(tops, 0.25) : 0.432;
+  const vBot = bots.length >= 2 ? percentile(bots, 0.75) : 0.545;
+  const vMid = (vTop + vBot) * 0.5;
+  const vSpan = clampNum(vBot - vTop, 0.08, 0.16);
+
+  // 2. Scan leftward from u = 0.72 -> 0.54 to locate exact torso-to-sleeve armpit seam
+  let armpitU = 0.68;
+  for (let u = 0.72; u >= 0.54; u -= 0.02) {
+    const band = scanColumnBand(u, 0.36, 0.74);
+    if (band && band.vBot > vBot + 0.045) {
+      armpitU = u + 0.02;
+      break;
+    }
+  }
+
+  // Seat feathered 3D sleeve root slightly inside the bodice seam so pink silk melts into pink silk with zero gap
+  const shoulderU = clampNum(armpitU - 0.035, 0.56, 0.685);
+
+  const detectedArmRig: ArmRig = {
+    armY: character.armRig?.armY ?? (0.5 - vMid) * CARD_HEIGHT,
+    shoulderLocalX: character.armRig?.shoulderLocalX ?? (1.0 - shoulderU) * CARD_WIDTH,
+    shoulderRadiusY:
+      character.armRig?.shoulderRadiusY ?? clampNum(vSpan * 0.5 * CARD_HEIGHT * 1.12, 0.175, 0.252),
+  };
+
+  // 3. Auto-aligned feathered heal region erasing 100% of the flat painted sleeve behind the 3D arm
+  const healX = clampNum(armpitU + 0.015, 0.66, 0.75);
+  const healY = clampNum(vTop - 0.045, 0.34, 0.58);
+  const healH = clampNum(vSpan + 0.1, 0.17, 0.31);
+  const healRect: NormalizedRect = character.healRect ?? {
+    x: healX,
+    y: healY,
+    w: 1.0 - healX,
+    h: healH,
+  };
+
+  // 4. Tightly inset crop of THIS character's own horizontal painted floral sleeve (across the center fold)
+  const insetY = vSpan * 0.16;
+  const sleeveSrcRect = {
+    x: cropX + cropW * 0.74,
+    y: cropY + cropH * (vTop + insetY),
+    w: cropW * 0.58,
+    h: Math.max(16, cropH * (vSpan - insetY * 2)),
+  };
+
+  const result: DetectedCharacterArm = { armRig: detectedArmRig, healRect, sleeveSrcRect };
+  detectedArmCache.set(cacheKey, result);
+  return result;
+}
+
+/**
+ * Composites the 3D tubular Áo Dài sleeve texture directly from either the reference card
+ * (for default SHAHNAB, bit-for-bit unchanged) or the active custom character's own painted sleeve!
+ */
+function compositeSleeveTexture(
+  img: HTMLImageElement,
+  sleeveCtx: CanvasRenderingContext2D,
+  customSrcRect: { x: number; y: number; w: number; h: number } | null = null,
+) {
+  const isCustom = Boolean(customSrcRect);
+  sleeveCtx.clearRect(0, 0, 1024, 384);
+  sleeveCtx.save();
+  sleeveCtx.filter = isCustom
+    ? 'contrast(1.06) saturate(1.08) brightness(0.96)'
+    : 'contrast(1.16) saturate(1.20) brightness(0.91)';
+
+  if (customSrcRect) {
+    sleeveCtx.drawImage(
+      img,
+      customSrcRect.x,
+      customSrcRect.y,
+      customSrcRect.w,
+      customSrcRect.h,
+      0,
+      0,
+      1024,
+      384,
+    );
+  } else {
+    // Untouched original Shahnab sleeve crop on 1_ccf56cf6.webp
+    sleeveCtx.drawImage(img, 448, 610, 170, 52, 0, 0, 1024, 384);
+  }
+  sleeveCtx.restore();
+
+  // Gentle rose-pink bodice tonal glaze near the shoulder root (u < 0.22) so transition from torso is invisible
+  const shoulderTone = sleeveCtx.createLinearGradient(0, 0, 240, 0);
+  shoulderTone.addColorStop(0.0, isCustom ? 'rgba(226, 76, 108, 0.24)' : 'rgba(218, 74, 102, 0.36)');
+  shoulderTone.addColorStop(0.65, isCustom ? 'rgba(226, 76, 108, 0.08)' : 'rgba(218, 74, 102, 0.12)');
+  shoulderTone.addColorStop(1.0, 'rgba(218, 74, 102, 0.0)');
+  sleeveCtx.fillStyle = shoulderTone;
+  sleeveCtx.fillRect(0, 0, 240, 384);
+
+  // Soft natural silk cylindrical shading along top & underside of the draped sleeve
+  const edgeShade = sleeveCtx.createLinearGradient(0, 0, 0, 384);
+  edgeShade.addColorStop(0, 'rgba(112, 16, 38, 0.20)');
+  edgeShade.addColorStop(0.18, 'rgba(255, 255, 255, 0.0)');
+  edgeShade.addColorStop(0.82, 'rgba(255, 255, 255, 0.0)');
+  edgeShade.addColorStop(1, 'rgba(88, 10, 28, 0.34)');
+  sleeveCtx.fillStyle = edgeShade;
+  sleeveCtx.fillRect(0, 0, 1024, 384);
+
+  // Tailored subtle Vietnamese Áo Dài stitched silk cuff hem right at the wrist edge (u = 0.95..1.0)
+  const cuffGrad = sleeveCtx.createLinearGradient(968, 0, 1024, 0);
+  cuffGrad.addColorStop(0.0, 'rgba(118, 14, 40, 0.0)');
+  cuffGrad.addColorStop(0.45, 'rgba(136, 18, 48, 0.32)');
+  cuffGrad.addColorStop(1.0, 'rgba(98, 10, 32, 0.50)');
+  sleeveCtx.fillStyle = cuffGrad;
+  sleeveCtx.fillRect(968, 0, 56, 384);
+
+  // Smoothly feather the shoulder-root alpha (0..13% width) so sleeve melts seamlessly into her illustrated Áo Dài!
+  sleeveCtx.save();
+  sleeveCtx.globalCompositeOperation = 'destination-in';
+  const alphaFeather = sleeveCtx.createLinearGradient(0, 0, 1024, 0);
+  alphaFeather.addColorStop(0.0, 'rgba(255, 255, 255, 0.0)');
+  alphaFeather.addColorStop(0.13, 'rgba(255, 255, 255, 1.0)');
+  alphaFeather.addColorStop(1.0, 'rgba(255, 255, 255, 1.0)');
+  sleeveCtx.fillStyle = alphaFeather;
+  sleeveCtx.fillRect(0, 0, 1024, 384);
+  sleeveCtx.restore();
+}
+
+function compositeInteriorLeftPanelFromImage(
   img: HTMLImageElement,
   leftCtx: CanvasRenderingContext2D,
   leftFoilCtx: CanvasRenderingContext2D,
-  rightCtx: CanvasRenderingContext2D,
-  rightFoilCtx: CanvasRenderingContext2D,
-  sleeveCtx: CanvasRenderingContext2D,
-  variant: CardVariantConfig,
+  character: CustomCharacterConfig | null = null,
+  cleanBackgroundImg: HTMLImageElement | null = null,
+  overrideHealRect: NormalizedRect | null = null,
 ) {
   const W = CARD_TEX_W;
   const H = CARD_TEX_H;
+  const srcW = img.naturalWidth || 1024;
+  const srcH = img.naturalHeight || 1024;
+  const isCustomFace = Boolean(character);
 
-  // --- 1. INTERIOR LEFT PANEL (EXACT ARTWORK FROM 1_ccf56cf6.webp WITH DEEP CRISP PRINT RICHNESS!) ---
+  // Normalized crop aligning the character's shoulder seamlessly with the 3D popping arm & card borders
+  const cropSpec = character?.crop ?? DEFAULT_LEFT_CROP;
+  const cropX = srcW * cropSpec.x;
+  const cropY = srcH * cropSpec.y;
+  const cropW = srcW * cropSpec.w;
+  const cropH = srcH * cropSpec.h;
+
   leftCtx.clearRect(0, 0, W, H);
   leftCtx.save();
-  leftCtx.filter = 'contrast(1.18) saturate(1.22) brightness(0.91)';
-  leftCtx.drawImage(img, 241, 380, 280, 512, 0, 0, W, H);
+  leftCtx.filter = isCustomFace
+    ? 'contrast(1.06) saturate(1.08) brightness(0.96)'
+    : 'contrast(1.18) saturate(1.22) brightness(0.91)';
+  leftCtx.drawImage(img, cropX, cropY, cropW, cropH, 0, 0, W, H);
 
-  // Seamlessly heal the flat photographed horizontal sleeve stub on the right side (x: 74.5%..100%, y: 40.5%..61%)
+  // Seamlessly heal the flat photographed horizontal sleeve stub on the right side
   // using a soft-feathered offscreen patch so ZERO flat pink ledge sticks out above/below the 3D shoulder joint!
-  const healX = Math.round(W * 0.745);
-  const healY = Math.round(H * 0.405);
-  const healW = W - healX;
-  const healH = Math.round(H * 0.205);
+  const healSpec = overrideHealRect ?? character?.healRect ?? DEFAULT_SLEEVE_HEAL;
+  const healX = Math.round(W * healSpec.x);
+  const healY = Math.round(H * healSpec.y);
+  const healW = Math.min(W - healX, Math.round(W * healSpec.w));
+  const healH = Math.round(H * healSpec.h);
 
   const patchCanvas = document.createElement('canvas');
   patchCanvas.width = healW;
   patchCanvas.height = healH;
   const pctx = patchCanvas.getContext('2d')!;
-  pctx.filter = 'contrast(1.18) saturate(1.22) brightness(0.91)';
-  // Sample clean bamboo slats & curtain background directly above the stub at the same X columns
+  // For custom faces (which may have wider hairstyles on the right), sample the clean hair-free
+  // bamboo slats & crimson curtain column from the reference artwork so no hair is ever cloned below the arm!
+  const useCleanRef = isCustomFace && Boolean(cleanBackgroundImg);
+  const bgImg = useCleanRef && cleanBackgroundImg ? cleanBackgroundImg : img;
+  const bgW = bgImg.naturalWidth || 1024;
+  const bgH = bgImg.naturalHeight || 1024;
+  const bgCropX = useCleanRef ? bgW * DEFAULT_LEFT_CROP.x : cropX;
+  const bgCropY = useCleanRef ? bgH * DEFAULT_LEFT_CROP.y : cropY;
+  const bgCropW = useCleanRef ? bgW * DEFAULT_LEFT_CROP.w : cropW;
+  const bgCropH = useCleanRef ? bgH * DEFAULT_LEFT_CROP.h : cropH;
+
+  pctx.filter = useCleanRef
+    ? 'contrast(1.12) saturate(1.12) brightness(0.98)'
+    : isCustomFace
+      ? 'contrast(1.06) saturate(1.08) brightness(0.96)'
+      : 'contrast(1.18) saturate(1.22) brightness(0.91)';
   pctx.drawImage(
-    img,
-    241 + 280 * 0.745,
-    380 + 512 * 0.195,
-    280 * 0.255,
-    512 * 0.205,
+    bgImg,
+    bgCropX + bgCropW * healSpec.x,
+    bgCropY + bgCropH * 0.195,
+    bgCropW * healSpec.w,
+    bgCropH * Math.min(0.205, healSpec.h),
     0,
     0,
     healW,
@@ -784,15 +1084,15 @@ function compositePhotoFaithfulAoDaiHong(
   pctx.globalCompositeOperation = 'destination-in';
   const hMask = pctx.createLinearGradient(0, 0, healW, 0);
   hMask.addColorStop(0.0, 'rgba(255,255,255,0)');
-  hMask.addColorStop(0.24, 'rgba(255,255,255,1)');
+  hMask.addColorStop(0.22, 'rgba(255,255,255,1)');
   hMask.addColorStop(1.0, 'rgba(255,255,255,1)');
   pctx.fillStyle = hMask;
   pctx.fillRect(0, 0, healW, healH);
 
   const vMask = pctx.createLinearGradient(0, 0, 0, healH);
   vMask.addColorStop(0.0, 'rgba(255,255,255,0)');
-  vMask.addColorStop(0.16, 'rgba(255,255,255,1)');
-  vMask.addColorStop(0.84, 'rgba(255,255,255,1)');
+  vMask.addColorStop(0.15, 'rgba(255,255,255,1)');
+  vMask.addColorStop(0.85, 'rgba(255,255,255,1)');
   vMask.addColorStop(1.0, 'rgba(255,255,255,0)');
   pctx.fillStyle = vMask;
   pctx.fillRect(0, 0, healW, healH);
@@ -823,7 +1123,59 @@ function compositePhotoFaithfulAoDaiHong(
   leftFoilCtx.fillStyle = '#9e9e9e';
   leftFoilCtx.fillRect(0, 0, W, 240);
   leftFoilCtx.fillRect(0, 0, 105, H);
+
+  // Keep custom illustrated portraits crisp and clear by softening holographic starburst foil over the face oval
+  if (isCustomFace) {
+    const faceMask = leftFoilCtx.createRadialGradient(
+      W * 0.53,
+      H * 0.34,
+      W * 0.12,
+      W * 0.53,
+      H * 0.34,
+      W * 0.38,
+    );
+    faceMask.addColorStop(0, '#000000');
+    faceMask.addColorStop(0.72, '#000000');
+    faceMask.addColorStop(1, 'rgba(0, 0, 0, 0)');
+    leftFoilCtx.fillStyle = faceMask;
+    leftFoilCtx.fillRect(0, 0, W, H);
+  }
   leftFoilCtx.restore();
+}
+
+/**
+ * Composites the photorealistic Interior Left, Interior Right, and Floral Áo Dài Sleeve
+ * directly from the reference image (/assets/1_ccf56cf6.webp)!
+ */
+function compositePhotoFaithfulAoDaiHong(
+  img: HTMLImageElement,
+  leftCtx: CanvasRenderingContext2D,
+  leftFoilCtx: CanvasRenderingContext2D,
+  rightCtx: CanvasRenderingContext2D,
+  rightFoilCtx: CanvasRenderingContext2D,
+  sleeveCtx: CanvasRenderingContext2D,
+  variant: CardVariantConfig,
+  customLeftImg?: HTMLImageElement | null,
+  activeCharacter?: CustomCharacterConfig | null,
+): ArmRig {
+  const W = CARD_TEX_W;
+  const H = CARD_TEX_H;
+
+  // --- 1. INTERIOR LEFT PANEL (DEFAULT SHAHNAB OR AUTO-ALIGNED CUSTOM CHARACTER!) ---
+  const useCustom = Boolean(customLeftImg && activeCharacter);
+  const detectedArm =
+    useCustom && customLeftImg && activeCharacter
+      ? detectCharacterArmRig(customLeftImg, activeCharacter.crop ?? DEFAULT_LEFT_CROP, activeCharacter)
+      : null;
+
+  compositeInteriorLeftPanelFromImage(
+    useCustom && customLeftImg ? customLeftImg : img,
+    leftCtx,
+    leftFoilCtx,
+    useCustom ? (activeCharacter ?? null) : null,
+    img,
+    detectedArm?.healRect ?? null,
+  );
 
   // --- 2. INTERIOR RIGHT PANEL (DEEP DARK IMPERIAL CRIMSON EMBOSSED FOIL + ZERO SEAM + CLEAN SCROLL!) ---
   rightCtx.clearRect(0, 0, W, H);
@@ -968,49 +1320,14 @@ function compositePhotoFaithfulAoDaiHong(
   }
   rightFoilCtx.restore();
 
-  // --- 3. SEAMLESS PINK FLORAL ROSE ÁO DÀI SLEEVE TEXTURE (MATCHES ENRICHED BODICE TONE!) ---
-  sleeveCtx.clearRect(0, 0, 1024, 384);
-  sleeveCtx.save();
-  sleeveCtx.filter = 'contrast(1.16) saturate(1.20) brightness(0.91)';
-  // Tightly cropped pure pink floral rose silk from her Áo Dài sleeve (avoids any top/bottom background sliver)
-  sleeveCtx.drawImage(img, 448, 610, 170, 52, 0, 0, 1024, 384);
-  sleeveCtx.restore();
+  // --- 3. SEAMLESS PINK FLORAL ROSE ÁO DÀI SLEEVE TEXTURE (EXACT MATCH TO ACTIVE CHARACTER!) ---
+  if (useCustom && customLeftImg && detectedArm) {
+    compositeSleeveTexture(customLeftImg, sleeveCtx, detectedArm.sleeveSrcRect);
+  } else {
+    compositeSleeveTexture(img, sleeveCtx, null);
+  }
 
-  // Gentle rose-pink bodice tonal glaze near the shoulder root (u < 0.22) so transition from torso is invisible
-  const shoulderTone = sleeveCtx.createLinearGradient(0, 0, 240, 0);
-  shoulderTone.addColorStop(0.0, 'rgba(218, 74, 102, 0.36)');
-  shoulderTone.addColorStop(0.65, 'rgba(218, 74, 102, 0.12)');
-  shoulderTone.addColorStop(1.0, 'rgba(218, 74, 102, 0.0)');
-  sleeveCtx.fillStyle = shoulderTone;
-  sleeveCtx.fillRect(0, 0, 240, 384);
-
-  // Soft natural silk cylindrical shading along top & underside of the draped sleeve
-  const edgeShade = sleeveCtx.createLinearGradient(0, 0, 0, 384);
-  edgeShade.addColorStop(0, 'rgba(112, 16, 38, 0.20)');
-  edgeShade.addColorStop(0.18, 'rgba(255, 255, 255, 0.0)');
-  edgeShade.addColorStop(0.82, 'rgba(255, 255, 255, 0.0)');
-  edgeShade.addColorStop(1, 'rgba(88, 10, 28, 0.34)');
-  sleeveCtx.fillStyle = edgeShade;
-  sleeveCtx.fillRect(0, 0, 1024, 384);
-
-  // Tailored subtle Vietnamese Áo Dài stitched silk cuff hem right at the wrist edge (u = 0.95..1.0)
-  const cuffGrad = sleeveCtx.createLinearGradient(968, 0, 1024, 0);
-  cuffGrad.addColorStop(0.0, 'rgba(118, 14, 40, 0.0)');
-  cuffGrad.addColorStop(0.45, 'rgba(136, 18, 48, 0.32)');
-  cuffGrad.addColorStop(1.0, 'rgba(98, 10, 32, 0.50)');
-  sleeveCtx.fillStyle = cuffGrad;
-  sleeveCtx.fillRect(968, 0, 56, 384);
-
-  // Smoothly feather the shoulder-root alpha (0..13% width) so sleeve melts seamlessly into her illustrated Áo Dài!
-  sleeveCtx.save();
-  sleeveCtx.globalCompositeOperation = 'destination-in';
-  const alphaFeather = sleeveCtx.createLinearGradient(0, 0, 1024, 0);
-  alphaFeather.addColorStop(0.0, 'rgba(255, 255, 255, 0.0)');
-  alphaFeather.addColorStop(0.13, 'rgba(255, 255, 255, 1.0)');
-  alphaFeather.addColorStop(1.0, 'rgba(255, 255, 255, 1.0)');
-  sleeveCtx.fillStyle = alphaFeather;
-  sleeveCtx.fillRect(0, 0, 1024, 384);
-  sleeveCtx.restore();
+  return detectedArm?.armRig ?? DEFAULT_ARM_RIG;
 }
 
 /** Procedural fallback / other family variants interior left panel */
@@ -1682,6 +1999,8 @@ export function createVariantTextures(
   variant: CardVariantConfig,
   maxAnisotropy: number,
   onReady?: () => void,
+  initialCustomCharacter: CustomCharacterConfig | null = null,
+  onArmRigChange?: (rig: ArmRig) => void,
 ): CardVariantTextureSet {
   const makeCanvas = (w = CARD_TEX_W, h = CARD_TEX_H) => {
     const c = document.createElement('canvas');
@@ -1734,6 +2053,69 @@ export function createVariantTextures(
   const sleeveMap = toColorTex(sleeveCanvas);
 
   let disposed = false;
+  let activeCharacter: CustomCharacterConfig | null = initialCustomCharacter;
+  let characterRequestToken = 0;
+
+  const getActiveCustomImg = (): HTMLImageElement | null => {
+    if (!activeCharacter) return null;
+    return cachedArtworkImages.get(resolveAssetUrl(activeCharacter.assetPath)) ?? null;
+  };
+
+  const applyLeftCharacterPanel = (
+    img: HTMLImageElement,
+    character: CustomCharacterConfig | null,
+  ) => {
+    if (disposed) return;
+    const refBgImg = cachedArtworkImages.get(REAL_OPEN_CARD_URL) ?? null;
+    const detected = character
+      ? detectCharacterArmRig(img, character.crop ?? DEFAULT_LEFT_CROP, character)
+      : null;
+
+    compositeInteriorLeftPanelFromImage(
+      img,
+      leftCanvas.getContext('2d')!,
+      leftMaskCanvas.getContext('2d')!,
+      character,
+      refBgImg,
+      detected?.healRect ?? null,
+    );
+
+    if (detected) {
+      compositeSleeveTexture(img, sleeveCanvas.getContext('2d')!, detected.sleeveSrcRect);
+    } else {
+      compositeSleeveTexture(img, sleeveCanvas.getContext('2d')!, null);
+    }
+
+    interiorLeftMap.needsUpdate = true;
+    interiorLeftFoilMask.needsUpdate = true;
+    sleeveMap.needsUpdate = true;
+    onArmRigChange?.(detected?.armRig ?? DEFAULT_ARM_RIG);
+    onReady?.();
+  };
+
+  const setCustomCharacter = (character: CustomCharacterConfig | null) => {
+    if (disposed || variant.id !== 'ao-dai-hong') return;
+    const prevId = activeCharacter?.id ?? null;
+    const nextId = character?.id ?? null;
+    if (prevId === nextId) return;
+
+    activeCharacter = character;
+    const token = ++characterRequestToken;
+
+    if (!character) {
+      loadReferenceCardImage((refImg) => {
+        if (disposed || token !== characterRequestToken) return;
+        applyLeftCharacterPanel(refImg, null);
+      });
+      return;
+    }
+
+    const customUrl = resolveAssetUrl(character.assetPath);
+    loadCardArtworkImage(customUrl, (customImg) => {
+      if (disposed || token !== characterRequestToken) return;
+      applyLeftCharacterPanel(customImg, character);
+    });
+  };
 
   const redrawCalligraphyTextures = () => {
     if (disposed) return;
@@ -1747,21 +2129,25 @@ export function createVariantTextures(
     drawBackCover(backCanvas.getContext('2d')!, variant);
     backMap.needsUpdate = true;
 
-    if (variant.id === 'ao-dai-hong' && cachedRefImage) {
-      compositePhotoFaithfulAoDaiHong(
-        cachedRefImage,
+    const baseRefImg = cachedArtworkImages.get(REAL_OPEN_CARD_URL);
+    if (variant.id === 'ao-dai-hong' && baseRefImg) {
+      const rig = compositePhotoFaithfulAoDaiHong(
+        baseRefImg,
         leftCanvas.getContext('2d')!,
         leftMaskCanvas.getContext('2d')!,
         rightCanvas.getContext('2d')!,
         rightMaskCanvas.getContext('2d')!,
         sleeveCanvas.getContext('2d')!,
         variant,
+        getActiveCustomImg(),
+        activeCharacter,
       );
       interiorLeftMap.needsUpdate = true;
       interiorLeftFoilMask.needsUpdate = true;
       interiorRightMap.needsUpdate = true;
       interiorRightFoilMask.needsUpdate = true;
       sleeveMap.needsUpdate = true;
+      onArmRigChange?.(rig);
     } else {
       const rightMaskCtx = rightMaskCanvas.getContext('2d')!;
       rightMaskCtx.setTransform(0.5, 0, 0, 0.5, 0, 0);
@@ -1772,11 +2158,12 @@ export function createVariantTextures(
     onReady?.();
   };
 
-  // For the hero default variant (Áo Dài Hồng), composite the EXACT real artwork from 1_ccf56cf6.webp!
+  // For the hero default variant (Áo Dài Hồng), composite the EXACT real artwork from 1_ccf56cf6.webp
+  // (plus the active custom character face + auto-matched arm rig if the link/name matched one on load!)
   if (variant.id === 'ao-dai-hong') {
     loadReferenceCardImage((img) => {
       if (disposed) return;
-      compositePhotoFaithfulAoDaiHong(
+      const rig = compositePhotoFaithfulAoDaiHong(
         img,
         leftCanvas.getContext('2d')!,
         leftMaskCanvas.getContext('2d')!,
@@ -1784,14 +2171,26 @@ export function createVariantTextures(
         rightMaskCanvas.getContext('2d')!,
         sleeveCanvas.getContext('2d')!,
         variant,
+        getActiveCustomImg(),
+        activeCharacter,
       );
       interiorLeftMap.needsUpdate = true;
       interiorLeftFoilMask.needsUpdate = true;
       interiorRightMap.needsUpdate = true;
       interiorRightFoilMask.needsUpdate = true;
       sleeveMap.needsUpdate = true;
+      onArmRigChange?.(rig);
       onReady?.();
     });
+
+    if (initialCustomCharacter) {
+      const token = ++characterRequestToken;
+      const customUrl = resolveAssetUrl(initialCustomCharacter.assetPath);
+      loadCardArtworkImage(customUrl, (customImg) => {
+        if (disposed || token !== characterRequestToken) return;
+        applyLeftCharacterPanel(customImg, initialCustomCharacter);
+      });
+    }
   }
 
   // Ensure Vietnamese calligraphic Google Fonts are fully loaded before finalizing canvas textures
@@ -1816,6 +2215,7 @@ export function createVariantTextures(
     interiorRightFoilMask,
     backMap,
     sleeveMap,
+    setCustomCharacter,
     dispose: () => {
       disposed = true;
       coverMap.dispose();
@@ -1871,59 +2271,6 @@ export function createSharedCardTextures(maxAnisotropy: number): SharedCardTextu
   paperBumpMap.repeat.set(2.5, 3.8);
   paperBumpMap.anisotropy = maxAnisotropy;
 
-  // Warm artisan linen tabletop texture (tactile cream parchment weave, zero stark white!)
-  const linenCanvas = document.createElement('canvas');
-  linenCanvas.width = 512;
-  linenCanvas.height = 512;
-  const lctx = linenCanvas.getContext('2d')!;
-  lctx.fillStyle = '#D9CEB8';
-  lctx.fillRect(0, 0, 512, 512);
-
-  const linenBumpCanvas = document.createElement('canvas');
-  linenBumpCanvas.width = 512;
-  linenBumpCanvas.height = 512;
-  const lbctx = linenBumpCanvas.getContext('2d')!;
-  lbctx.fillStyle = '#808080';
-  lbctx.fillRect(0, 0, 512, 512);
-
-  for (let y = 0; y < 512; y += 4) {
-    lctx.fillStyle = y % 8 === 0 ? 'rgba(164, 146, 118, 0.22)' : 'rgba(246, 238, 220, 0.18)';
-    lctx.fillRect(0, y, 512, 2);
-    lbctx.fillStyle = y % 8 === 0 ? '#707070' : '#949494';
-    lbctx.fillRect(0, y, 512, 2);
-  }
-  for (let x = 0; x < 512; x += 4) {
-    lctx.fillStyle = x % 8 === 0 ? 'rgba(162, 142, 114, 0.18)' : 'rgba(246, 238, 220, 0.18)';
-    lctx.fillRect(x, 0, 2, 512);
-    lbctx.fillStyle = x % 8 === 0 ? '#747474' : '#909090';
-    lbctx.fillRect(x, 0, 2, 512);
-  }
-  for (let i = 0; i < 420; i++) {
-    const fx = rand() * 512;
-    const fy = rand() * 512;
-    const fl = 4 + rand() * 10;
-    const fa = rand() * Math.PI * 2;
-    lctx.strokeStyle = 'rgba(155, 128, 92, 0.22)';
-    lctx.lineWidth = 1.1;
-    lctx.beginPath();
-    lctx.moveTo(fx, fy);
-    lctx.lineTo(fx + Math.cos(fa) * fl, fy + Math.sin(fa) * fl);
-    lctx.stroke();
-  }
-
-  const linenTableMap = new THREE.CanvasTexture(linenCanvas);
-  linenTableMap.colorSpace = THREE.SRGBColorSpace;
-  linenTableMap.wrapS = THREE.RepeatWrapping;
-  linenTableMap.wrapT = THREE.RepeatWrapping;
-  linenTableMap.repeat.set(9, 9);
-  linenTableMap.anisotropy = maxAnisotropy;
-
-  const linenBumpMap = new THREE.CanvasTexture(linenBumpCanvas);
-  linenBumpMap.wrapS = THREE.RepeatWrapping;
-  linenBumpMap.wrapT = THREE.RepeatWrapping;
-  linenBumpMap.repeat.set(9, 9);
-  linenBumpMap.anisotropy = maxAnisotropy;
-
   // Deep studio floating contact shadow anchoring the card in the spotlight
   const shadowCanvas = document.createElement('canvas');
   shadowCanvas.width = 512;
@@ -1950,39 +2297,14 @@ export function createSharedCardTextures(maxAnisotropy: number): SharedCardTextu
   psc.fillRect(0, 0, 512, 512);
   const popShadowMap = new THREE.CanvasTexture(popShadowCanvas);
 
-  // Delicate organic golden Hoa Mai blossom petal
-  const petalCanvas = document.createElement('canvas');
-  petalCanvas.width = 128;
-  petalCanvas.height = 128;
-  const pctx = petalCanvas.getContext('2d')!;
-  const pGrad = pctx.createRadialGradient(64, 58, 6, 64, 64, 54);
-  pGrad.addColorStop(0, '#FFF1A6');
-  pGrad.addColorStop(0.55, '#F5C445');
-  pGrad.addColorStop(1, '#D88D1E');
-  pctx.fillStyle = pGrad;
-  pctx.beginPath();
-  pctx.moveTo(64, 12);
-  pctx.bezierCurveTo(106, 30, 108, 92, 64, 114);
-  pctx.bezierCurveTo(20, 92, 22, 30, 64, 12);
-  pctx.closePath();
-  pctx.fill();
-  const petalMap = new THREE.CanvasTexture(petalCanvas);
-  petalMap.colorSpace = THREE.SRGBColorSpace;
-
   return {
     paperBumpMap,
-    linenTableMap,
-    linenBumpMap,
     contactShadowMap,
     popShadowMap,
-    petalMap,
     dispose: () => {
       paperBumpMap.dispose();
-      linenTableMap.dispose();
-      linenBumpMap.dispose();
       contactShadowMap.dispose();
       popShadowMap.dispose();
-      petalMap.dispose();
     },
   };
 }

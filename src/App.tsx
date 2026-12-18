@@ -1,34 +1,99 @@
 import { useEffect, useRef, useState } from 'react';
 import { TetCardScene } from './card/TetCardScene';
+import { resolveCustomCharacterForName } from './card/customCharacters';
 import { TetBackdropDecor } from './components/TetBackdropDecor';
+import { VisitorCounterBadge } from './components/VisitorCounterBadge';
 import { WishSignatureFooter } from './components/WishSignatureFooter';
+import { resolveAssetUrl } from './utils/assetUrl';
+import { CardAudioController } from './utils/cardAudio';
+import { parseWishNameFromSearch } from './utils/shareLink';
 
 export default function App() {
   const canvasMountRef = useRef<HTMLDivElement | null>(null);
   const sceneRef = useRef<TetCardScene | null>(null);
+  const audioRef = useRef<CardAudioController | null>(null);
+  const recoveryTimerRef = useRef<number | null>(null);
+  const recoveryAttemptsRef = useRef(0);
+  const [sceneKey, setSceneKey] = useState(0);
   const [webglError, setWebglError] = useState(false);
+  const [customName, setCustomName] = useState<string>(() =>
+    parseWishNameFromSearch(window.location.search),
+  );
+  const customNameRef = useRef(customName);
+  customNameRef.current = customName;
 
-  // Mount Three.js WebGL scene once; user interacts directly by clicking, dragging, and pinching/scrolling
+  // Mount Three.js WebGL scene; automatically recovers if WebGL context is dropped by Safari/mobile tab switching
   useEffect(() => {
     const mount = canvasMountRef.current;
     if (!mount) return;
 
+    const clearRecoveryTimer = () => {
+      if (recoveryTimerRef.current !== null) {
+        window.clearTimeout(recoveryTimerRef.current);
+        recoveryTimerRef.current = null;
+      }
+    };
+
+    const scheduleAutoRecovery = () => {
+      clearRecoveryTimer();
+      if (recoveryAttemptsRef.current >= 2) {
+        setWebglError(true);
+        return;
+      }
+      recoveryTimerRef.current = window.setTimeout(() => {
+        recoveryTimerRef.current = null;
+        recoveryAttemptsRef.current += 1;
+        setSceneKey((prev) => prev + 1);
+      }, 1200);
+    };
+
+    const audio = new CardAudioController(resolveAssetUrl('assets/song_a4591ffc.mp3'));
+    audioRef.current = audio;
+
     try {
       const scene = new TetCardScene(mount, {
-        onWebGLContextLost: () => setWebglError(true),
-        onWebGLContextRestored: () => setWebglError(false),
+        initialCustomCharacter: resolveCustomCharacterForName(customNameRef.current),
+        onUserInteraction: () => audio.warmUp(),
+        onOpenStateChange: (isOpen) => audio.setPlaying(isOpen),
+        onWebGLContextLost: () => {
+          scheduleAutoRecovery();
+        },
+        onWebGLContextRestored: () => {
+          clearRecoveryTimer();
+          recoveryAttemptsRef.current = 0;
+          setWebglError(false);
+        },
       });
       sceneRef.current = scene;
+      setWebglError(false);
 
       return () => {
+        clearRecoveryTimer();
         scene.dispose();
         sceneRef.current = null;
+        audio.dispose();
+        audioRef.current = null;
       };
     } catch {
-      setWebglError(true);
-      return undefined;
+      audio.dispose();
+      audioRef.current = null;
+      scheduleAutoRecovery();
+      return () => {
+        clearRecoveryTimer();
+      };
     }
-  }, []);
+  }, [sceneKey]);
+
+  const handleManualReloadScene = () => {
+    recoveryAttemptsRef.current = 0;
+    setWebglError(false);
+    setSceneKey((prev) => prev + 1);
+  };
+
+  // Live-swap character artwork whenever the custom name matches (or stops matching) a custom character
+  useEffect(() => {
+    sceneRef.current?.setCustomCharacter(resolveCustomCharacterForName(customName));
+  }, [customName]);
 
   // Silent convenience keyboard shortcuts (Space: open/close, R: reset view, +/-: zoom)
   useEffect(() => {
@@ -55,7 +120,7 @@ export default function App() {
   }, []);
 
   return (
-    <main className="relative h-full w-full overflow-hidden bg-[#260E0D] select-none">
+    <main className="fixed inset-0 h-full w-full overflow-hidden bg-[#260E0D] select-none">
       {/* Minimalist Tết rice-paper backdrop with warm gallery spotlight, left 4-diamond string & top-right Hoa Mai branch */}
       <TetBackdropDecor />
 
@@ -66,22 +131,32 @@ export default function App() {
         className="relative z-10 h-full w-full cursor-grab active:cursor-grabbing"
       />
 
-      {/* Minimalist gilded signature footer with subtle + personalize & share popover */}
-      <WishSignatureFooter />
+      {/* Quiet bottom-left visitor counter for GitHub Pages */}
+      <VisitorCounterBadge />
 
-      {/* Graceful WebGL fallback banner if context is lost or unavailable */}
+      {/* Minimalist gilded signature footer with subtle + personalize & share popover */}
+      <WishSignatureFooter customName={customName} onCustomNameChange={setCustomName} />
+
+      {/* Graceful WebGL recovery overlay if hardware context cannot be restored automatically */}
       {webglError && (
         <div
           role="alert"
-          className="fixed inset-0 z-30 flex items-center justify-center bg-[#F7F1E4]/95 p-6"
+          className="fixed inset-0 z-30 flex items-center justify-center bg-[#260E0D]/92 p-6"
         >
-          <div className="max-w-sm rounded-2xl border border-[#2A1A17]/12 bg-[#FCF8EF] p-6 text-center shadow-lg">
-            <h2 className="font-display text-xl font-bold text-[#8F1422]">
-              3D View Unavailable
+          <div className="max-w-sm rounded-2xl border border-[#E5C17B]/30 bg-[#2E0B0E] p-6 text-center shadow-[0_18px_48px_rgba(8,2,2,0.78)]">
+            <h2 className="font-display text-xl font-bold text-[#F9E19F]">
+              3D Display Paused
             </h2>
-            <p className="mt-2 text-sm text-[#5A3F36]">
-              Your browser paused WebGL rendering. Refresh the page to restore the 3D Tết card.
+            <p className="mt-2 text-sm text-[#EED9AE]/85">
+              Your browser paused 3D rendering to save memory. Tap below to restore the Tết card.
             </p>
+            <button
+              type="button"
+              onClick={handleManualReloadScene}
+              className="mt-4 inline-flex cursor-pointer items-center justify-center rounded-xl bg-gradient-to-b from-[#EAC575] to-[#C8963E] px-5 py-2.5 text-xs font-semibold tracking-[0.04em] text-[#28080A] shadow-md transition-all hover:brightness-105 active:scale-[0.98]"
+            >
+              Restore 3D Card
+            </button>
           </div>
         </div>
       )}

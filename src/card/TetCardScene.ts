@@ -2,11 +2,13 @@ import * as THREE from 'three';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
 import {
+  ArmRig,
   CAMERA_PRESETS,
   CARD_HEIGHT,
   CARD_THICKNESS,
   CARD_WIDTH,
   CameraPresetId,
+  DEFAULT_ARM_RIG,
   clamp01,
   computeCardKinematics,
   dampValue,
@@ -21,7 +23,9 @@ import {
 } from './banknoteCatalog';
 import {
   BanknoteTextureSet,
+  SharedBanknoteMaps,
   createBanknoteTexturesByDenomination,
+  createSharedBanknoteMaps,
 } from './banknoteTexture';
 import {
   CardVariantTextureSet,
@@ -35,9 +39,13 @@ import {
   createHolographicFoilMaterial,
 } from './shaders';
 import { SculptedHandAndNote, createSculptedHandAndBanknote } from './sculptedHand';
+import { CustomCharacterConfig } from './customCharacters';
 
 export interface SceneCallbacks {
+  initialCustomCharacter?: CustomCharacterConfig | null;
+  onOpenStateChange?: (isOpen: boolean) => void;
   onOpenProgressChange?: (progress: number, isOpen: boolean) => void;
+  onUserInteraction?: () => void;
   onWebGLContextLost?: () => void;
   onWebGLContextRestored?: () => void;
 }
@@ -53,19 +61,36 @@ const _scratchEuler = new THREE.Euler();
 const _raycaster = new THREE.Raycaster();
 const _pointerNdc = new THREE.Vector2();
 
-function detectSoftwareWebGL(): boolean {
+/** Detects software WebGL directly from an existing context without allocating a second probe context */
+function isSoftwareWebGLContext(gl: WebGLRenderingContext | WebGL2RenderingContext | null): boolean {
+  if (!gl) return true;
   try {
-    const probeCanvas = document.createElement('canvas');
-    const gl = probeCanvas.getContext('webgl2') || probeCanvas.getContext('webgl');
-    if (!gl) return true;
     const ext = gl.getExtension('WEBGL_debug_renderer_info');
     const param = ext ? ext.UNMASKED_RENDERER_WEBGL : gl.RENDERER;
     const gpu = String(gl.getParameter(param) ?? '');
-    gl.getExtension('WEBGL_lose_context')?.loseContext();
     return /SwiftShader|llvmpipe|softpipe|Software|Basic Render/i.test(gpu);
   } catch {
-    return true;
+    return false;
   }
+}
+
+/** Creates a transparent WebGLRenderer with graceful fallback if antialias/high-performance is rejected */
+function createResilientWebGLRenderer(): THREE.WebGLRenderer {
+  const configs: THREE.WebGLRendererParameters[] = [
+    { antialias: true, powerPreference: 'high-performance', alpha: true },
+    { antialias: false, powerPreference: 'default', alpha: true },
+    { antialias: false, alpha: true },
+  ];
+
+  let lastErr: unknown = null;
+  for (const cfg of configs) {
+    try {
+      return new THREE.WebGLRenderer(cfg);
+    } catch (err) {
+      lastErr = err;
+    }
+  }
+  throw lastErr ?? new Error('Unable to initialize WebGLRenderer');
 }
 
 /** Builds a realistic rounded-corner beveled cardstock panel slab (matching real die-cut Tết envelopes) */
@@ -180,8 +205,10 @@ export class TetCardScene {
   private controls: OrbitControls;
   private pmremEnvTex: THREE.Texture | null = null;
 
-  // Textures & materials (single hero Áo Dài Hồng girl character + preloaded VND banknote pool)
+  // Textures & materials (single hero Áo Dài Hồng girl character + lazy/staggered VND banknote pool)
+  private maxAniso = 1;
   private sharedTextures: SharedCardTextures;
+  private sharedBanknoteMaps: SharedBanknoteMaps;
   private banknoteTextureCache = new Map<BanknoteDenominationId, BanknoteTextureSet>();
   private banknoteRandomizer = new BanknoteRandomizer(AVAILABLE_BANKNOTE_DENOMINATIONS);
   private currentBanknoteDenomination: BanknoteDenominationId;
@@ -215,6 +242,8 @@ export class TetCardScene {
   private lastReportedOpen = -1;
   private elapsedTime = 0;
   private lastTickTime = performance.now();
+  private activeArmRig: ArmRig = DEFAULT_ARM_RIG;
+  private hasOpenedOnce = false;
 
   // Camera transition state
   private cameraTransitionActive = false;
@@ -232,20 +261,18 @@ export class TetCardScene {
   private lastWidth = 0;
   private lastHeight = 0;
   private disposed = false;
+  private contextLost = false;
+  private mountSyncRafId = 0;
 
   private resizeObserver: ResizeObserver | null = null;
 
   constructor(container: HTMLElement, callbacks: SceneCallbacks = {}) {
     this.container = container;
     this.callbacks = callbacks;
-    this.isSoftwareGl = detectSoftwareWebGL();
 
-    // 1. Transparent WebGL renderer with Khronos NeutralToneMapping (preserves deep vivid crimson with zero ACES salmon wash!)
-    this.renderer = new THREE.WebGLRenderer({
-      antialias: !this.isSoftwareGl,
-      powerPreference: 'high-performance',
-      alpha: true,
-    });
+    // 1. Single transparent WebGL renderer with resilient fallback & zero throwaway probe context
+    this.renderer = createResilientWebGLRenderer();
+    this.isSoftwareGl = isSoftwareWebGLContext(this.renderer.getContext());
     this.renderer.setClearColor(0x000000, 0);
     this.renderer.outputColorSpace = THREE.SRGBColorSpace;
     this.renderer.toneMapping = THREE.NeutralToneMapping;
@@ -254,8 +281,9 @@ export class TetCardScene {
     this.renderer.shadowMap.enabled = !this.isSoftwareGl;
     this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
 
-    const width = Math.max(1, container.clientWidth);
-    const height = Math.max(1, container.clientHeight);
+    // Guard against transient 0x0 initial container dimensions in iframes & mobile Safari
+    const width = Math.max(2, container.clientWidth || window.innerWidth || 1024);
+    const height = Math.max(2, container.clientHeight || window.innerHeight || 768);
     this.lastWidth = width;
     this.lastHeight = height;
     this.pendingWidth = width;
@@ -269,11 +297,7 @@ export class TetCardScene {
 
     // 2. Scene with transparent background + RoomEnvironment studio IBL for holographic & polymer reflections
     this.scene = new THREE.Scene();
-
-    const pmrem = new THREE.PMREMGenerator(this.renderer);
-    this.pmremEnvTex = pmrem.fromScene(new RoomEnvironment(), 0.04).texture;
-    this.scene.environment = this.pmremEnvTex;
-    pmrem.dispose();
+    this.rebuildEnvironmentMap();
 
     // 3. Responsive Camera & OrbitControls (mouse drag/wheel + touch rotate/pinch)
     const aspect = width / height;
@@ -312,20 +336,23 @@ export class TetCardScene {
     this.setupLighting();
 
     // 5. Textures & Single-Character Composite 3D Card Model (Áo Dài Hồng girl)
-    const maxAniso = this.renderer.capabilities.getMaxAnisotropy();
-    this.sharedTextures = createSharedCardTextures(maxAniso);
-    for (const denom of AVAILABLE_BANKNOTE_DENOMINATIONS) {
-      this.banknoteTextureCache.set(
-        denom,
-        createBanknoteTexturesByDenomination(denom, maxAniso, () => this.requestRender()),
-      );
-    }
+    this.maxAniso = this.renderer.capabilities.getMaxAnisotropy();
+    this.sharedTextures = createSharedCardTextures(this.maxAniso);
+    this.sharedBanknoteMaps = createSharedBanknoteMaps(this.maxAniso);
+
+    // Defer banknote image fetch until first interaction or card open so initial closed-card load stays ultra-lean.
     this.currentBanknoteDenomination = this.banknoteRandomizer.next();
-    this.banknoteTextures = this.banknoteTextureCache.get(this.currentBanknoteDenomination)!;
+    this.banknoteTextures = this.getOrCreateBanknoteTextures(this.currentBanknoteDenomination, false);
+
     this.cardTextures = createVariantTextures(
       getCardVariant('ao-dai-hong'),
-      maxAniso,
+      this.maxAniso,
       () => this.requestRender(),
+      callbacks.initialCustomCharacter ?? null,
+      (rig) => {
+        this.activeArmRig = rig;
+        this.requestRender();
+      },
     );
 
     this.buildTetCard();
@@ -337,7 +364,52 @@ export class TetCardScene {
     this.applyKinematics(0, 0, 0);
     this.bindEvents();
     this.syncDataAttributes();
+
+    // Synchronous first draw so the card is immediately painted on frame 1 (zero blank flash)
+    try {
+      this.renderer.render(this.scene, this.camera);
+    } catch {
+      // Handled by requestRender & context-loss recovery
+    }
+
     this.requestRender();
+
+    // Re-check viewport dimensions on next animation frame in case iframe/mobile layout settled late
+    this.mountSyncRafId = requestAnimationFrame(() => {
+      this.mountSyncRafId = 0;
+      if (!this.disposed) {
+        this.handleResize();
+        this.requestRender();
+      }
+    });
+  }
+
+  private rebuildEnvironmentMap() {
+    try {
+      this.pmremEnvTex?.dispose();
+      const pmrem = new THREE.PMREMGenerator(this.renderer);
+      this.pmremEnvTex = pmrem.fromScene(new RoomEnvironment(), 0.04).texture;
+      this.scene.environment = this.pmremEnvTex;
+      pmrem.dispose();
+    } catch {
+      // Keep scene renderable with directional/hemisphere lights even if PMREM temporarily fails
+      this.scene.environment = null;
+    }
+  }
+
+  private getOrCreateBanknoteTextures(denom: BanknoteDenominationId, autoStart = true): BanknoteTextureSet {
+    let entry = this.banknoteTextureCache.get(denom);
+    if (!entry) {
+      entry = createBanknoteTexturesByDenomination(
+        denom,
+        this.maxAniso,
+        () => this.requestRender(),
+        this.sharedBanknoteMaps,
+        autoStart,
+      );
+      this.banknoteTextureCache.set(denom, entry);
+    }
+    return entry;
   }
 
   private setupLighting() {
@@ -577,6 +649,7 @@ export class TetCardScene {
     p2: { x: number; y: number; z: number },
     p3: { x: number; y: number; z: number },
     handScale: number,
+    shoulderRadiusY = DEFAULT_ARM_RIG.shoulderRadiusY,
   ) {
     const pos = this.sleeveGeometry.attributes.position;
     let idx = 0;
@@ -616,9 +689,9 @@ export class TetCardScene {
         (1 - orthoBlend) + _scratchVecB.z * orthoBlend,
       ).normalize();
 
-      // Anatomical Áo Dài sleeve taper: exact shoulder height (0.232) -> smooth draped mid-sleeve -> tailored wrist cuff (0.122)
+      // Anatomical Áo Dài sleeve taper: matched shoulder height -> smooth draped mid-sleeve -> tailored wrist cuff (0.122)
       const cuffTuck = iu === SLEEVE_SEGMENTS_U ? 0.88 : 1.0;
-      const ry = (0.232 * (1 - u) + 0.122 * u + 0.012 * Math.sin(u * Math.PI)) * (0.72 + 0.28 * handScale) * cuffTuck;
+      const ry = (shoulderRadiusY * (1 - u) + 0.122 * u + 0.012 * Math.sin(u * Math.PI)) * (0.72 + 0.28 * handScale) * cuffTuck;
       const volumeRamp = THREE.MathUtils.smoothstep(u, 0.0, 0.36);
       const rz = (0.003 + 0.088 * volumeRamp) * (0.68 + 0.32 * handScale) * cuffTuck;
 
@@ -644,7 +717,7 @@ export class TetCardScene {
   }
 
   private applyKinematics(openProgress: number, openVelocity: number, time: number) {
-    const k = computeCardKinematics(openProgress, openVelocity, time * 2.0);
+    const k = computeCardKinematics(openProgress, openVelocity, time * 2.0, this.activeArmRig);
 
     this.cardRootGroup.position.x = k.cardCenterOffsetX;
     this.coverPivotGroup.rotation.y = k.coverRotationY;
@@ -670,7 +743,14 @@ export class TetCardScene {
         y: k.handPos.y + _scratchVecA.y,
         z: k.handPos.z + _scratchVecA.z,
       };
-      this.updateTubularSleeve(k.shoulderPos, k.sleeveControl1, k.sleeveControl2, wristTarget, k.handScale);
+      this.updateTubularSleeve(
+        k.shoulderPos,
+        k.sleeveControl1,
+        k.sleeveControl2,
+        wristTarget,
+        k.handScale,
+        this.activeArmRig.shoulderRadiusY,
+      );
 
       // Banknote celebratory unfurl flourish inside the thumb & index grip
       this.sculptedHand.banknotePivot.position.y = 0.02 + k.banknotePopOffsetY;
@@ -700,14 +780,21 @@ export class TetCardScene {
     dom.addEventListener('webglcontextlost', this.handleContextLost);
     dom.addEventListener('webglcontextrestored', this.handleContextRestored);
 
-    this.resizeObserver = new ResizeObserver(() => this.handleResize());
-    this.resizeObserver.observe(this.container);
+    if (typeof ResizeObserver !== 'undefined') {
+      this.resizeObserver = new ResizeObserver(() => this.handleResize());
+      this.resizeObserver.observe(this.container);
+    }
     window.addEventListener('resize', this.handleResize);
+    window.addEventListener('orientationchange', this.handleResize);
+    window.addEventListener('pageshow', this.handlePageResume);
+    document.addEventListener('visibilitychange', this.handleVisibilityChange);
   }
 
   private handlePointerDown = (e: PointerEvent) => {
     this.pointerDownPos.x = e.clientX;
     this.pointerDownPos.y = e.clientY;
+    this.banknoteTextures.ensureLoaded();
+    this.callbacks.onUserInteraction?.();
   };
 
   private handlePointerUp = (e: PointerEvent) => {
@@ -717,6 +804,7 @@ export class TetCardScene {
     if (Math.hypot(dx, dy) > 10) return;
 
     const rect = this.renderer.domElement.getBoundingClientRect();
+    if (rect.width < 2 || rect.height < 2) return;
     _pointerNdc.x = ((e.clientX - rect.left) / rect.width) * 2 - 1;
     _pointerNdc.y = -((e.clientY - rect.top) / rect.height) * 2 + 1;
     _raycaster.setFromCamera(_pointerNdc, this.camera);
@@ -727,37 +815,117 @@ export class TetCardScene {
     }
   };
 
+  private markAllTexturesForUpload() {
+    this.cardTextures.coverMap.needsUpdate = true;
+    this.cardTextures.coverFoilMask.needsUpdate = true;
+    this.cardTextures.interiorLeftMap.needsUpdate = true;
+    this.cardTextures.interiorLeftFoilMask.needsUpdate = true;
+    this.cardTextures.interiorRightMap.needsUpdate = true;
+    this.cardTextures.interiorRightFoilMask.needsUpdate = true;
+    this.cardTextures.backMap.needsUpdate = true;
+    this.cardTextures.sleeveMap.needsUpdate = true;
+    this.sharedTextures.paperBumpMap.needsUpdate = true;
+    this.sharedTextures.contactShadowMap.needsUpdate = true;
+    this.sharedTextures.popShadowMap.needsUpdate = true;
+    this.sharedBanknoteMaps.polymerOviMask.needsUpdate = true;
+    this.sharedBanknoteMaps.paperLusterMask.needsUpdate = true;
+    this.sharedBanknoteMaps.polymerBumpMap.needsUpdate = true;
+    this.sharedBanknoteMaps.paperBumpMap.needsUpdate = true;
+    this.banknoteTextureCache.forEach((tex) => {
+      tex.frontMap.needsUpdate = true;
+      tex.backMap.needsUpdate = true;
+    });
+    this.scene.traverse((obj) => {
+      if (obj instanceof THREE.Mesh) {
+        const mats = Array.isArray(obj.material) ? obj.material : [obj.material];
+        for (const m of mats) {
+          const std = m as THREE.MeshStandardMaterial;
+          if (std.map) std.map.needsUpdate = true;
+          if (std.bumpMap) std.bumpMap.needsUpdate = true;
+          std.needsUpdate = true;
+        }
+      }
+    });
+  }
+
   private handleContextLost = (e: Event) => {
     e.preventDefault();
+    this.contextLost = true;
+    this.renderBusy = false;
+    cancelAnimationFrame(this.frameId);
+    clearTimeout(this.frameId);
     this.callbacks.onWebGLContextLost?.();
   };
 
   private handleContextRestored = () => {
+    if (this.disposed) return;
+    this.contextLost = false;
+    this.renderBusy = false;
+    this.lastTickTime = performance.now();
+    this.rebuildEnvironmentMap();
+    this.markAllTexturesForUpload();
     this.callbacks.onWebGLContextRestored?.();
+    this.handleResize();
+    this.requestRender();
+  };
+
+  private handleVisibilityChange = () => {
+    if (this.disposed || document.visibilityState !== 'visible') return;
+    this.handlePageResume();
+  };
+
+  private handlePageResume = () => {
+    if (this.disposed) return;
+    const gl = this.renderer.getContext();
+    if (gl && typeof gl.isContextLost === 'function' && gl.isContextLost()) {
+      if (!this.contextLost) {
+        this.contextLost = true;
+        this.callbacks.onWebGLContextLost?.();
+      }
+      return;
+    }
+    // Unstick any animation frame or fenceSync timer paused while backgrounded / in Safari bfcache
+    cancelAnimationFrame(this.frameId);
+    clearTimeout(this.frameId);
+    this.renderBusy = false;
+    this.lastTickTime = performance.now();
+    this.handleResize();
     this.requestRender();
   };
 
   private handleResize = () => {
     if (this.disposed) return;
-    const width = Math.max(1, this.container.clientWidth);
-    const height = Math.max(1, this.container.clientHeight);
-    if (width === this.pendingWidth && height === this.pendingHeight) return;
-    this.pendingWidth = width;
-    this.pendingHeight = height;
+    const rawW = this.container.clientWidth;
+    const rawH = this.container.clientHeight;
+    // Never shrink WebGL canvas to 0x0 or 1x1 during hidden tabs, iframe transitions, or mobile bar glitches
+    if (rawW < 2 || rawH < 2) return;
+    if (rawW === this.pendingWidth && rawH === this.pendingHeight) return;
+    this.pendingWidth = rawW;
+    this.pendingHeight = rawH;
     this.requestRender();
   };
 
   // --- PUBLIC API ---
 
   public setTargetOpenProgress(value: number) {
-    this.targetOpenProgress = clamp01(value);
+    const nextProgress = clamp01(value);
+    const wasOpen = this.targetOpenProgress >= 0.5;
+    const isNowOpen = nextProgress >= 0.5;
+    this.targetOpenProgress = nextProgress;
     this.syncDataAttributes();
     this.requestRender();
+    if (wasOpen !== isNowOpen) {
+      this.callbacks.onOpenStateChange?.(isNowOpen);
+    }
+  }
+
+  public setCustomCharacter(character: CustomCharacterConfig | null) {
+    this.cardTextures.setCustomCharacter(character);
   }
 
   public setBanknoteDenomination(denomination: BanknoteDenominationId, markInRandomizer = true) {
-    const texSet = this.banknoteTextureCache.get(denomination);
-    if (!texSet) return;
+    const texSet = this.getOrCreateBanknoteTextures(denomination);
+    texSet.ensureLoaded();
     if (markInRandomizer) {
       this.banknoteRandomizer.markShown(denomination);
     }
@@ -770,6 +938,8 @@ export class TetCardScene {
 
   public randomizeBanknote(): BanknoteDenominationId {
     const picked = this.banknoteRandomizer.next();
+    const pickedTex = this.getOrCreateBanknoteTextures(picked);
+    pickedTex.ensureLoaded();
     this.setBanknoteDenomination(picked, false);
     return picked;
   }
@@ -777,7 +947,12 @@ export class TetCardScene {
   public toggleOpen() {
     const shouldOpen = this.targetOpenProgress < 0.5;
     if (shouldOpen) {
-      this.randomizeBanknote();
+      if (!this.hasOpenedOnce) {
+        this.hasOpenedOnce = true;
+        this.banknoteTextures.ensureLoaded();
+      } else {
+        this.randomizeBanknote();
+      }
     }
     this.setTargetOpenProgress(shouldOpen ? 1 : 0);
     if (shouldOpen) {
@@ -843,28 +1018,46 @@ export class TetCardScene {
   // --- PACED RENDER SCHEDULING (Software WebGL Safe) ---
 
   private afterDraw(cb: () => void) {
-    const gl = this.renderer.getContext() as WebGL2RenderingContext;
-    if (typeof gl.fenceSync === 'function') {
-      const sync = gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE, 0);
-      gl.flush();
-      const poll = () => {
-        if (this.disposed) return;
-        const state = sync && gl.getSyncParameter(sync, gl.SYNC_STATUS);
-        if (state === gl.UNSIGNALED) {
-          this.frameId = window.setTimeout(poll, 5);
-        } else {
-          if (sync) gl.deleteSync(sync);
+    try {
+      const gl = this.renderer.getContext() as WebGL2RenderingContext;
+      if (gl && typeof gl.isContextLost === 'function' && gl.isContextLost()) {
+        this.frameId = window.setTimeout(cb, 80);
+        return;
+      }
+      if (gl && typeof gl.fenceSync === 'function') {
+        const sync = gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE, 0);
+        if (!sync) {
           this.frameId = window.setTimeout(cb, 80);
+          return;
         }
-      };
-      this.frameId = window.setTimeout(poll, 5);
-    } else {
-      this.frameId = window.setTimeout(cb, 80);
+        gl.flush();
+        let polls = 0;
+        const poll = () => {
+          if (this.disposed || this.contextLost) return;
+          polls += 1;
+          try {
+            const state = gl.getSyncParameter(sync, gl.SYNC_STATUS);
+            if (state === gl.UNSIGNALED && polls < 120) {
+              this.frameId = window.setTimeout(poll, 5);
+            } else {
+              gl.deleteSync(sync);
+              this.frameId = window.setTimeout(cb, 80);
+            }
+          } catch {
+            this.frameId = window.setTimeout(cb, 80);
+          }
+        };
+        this.frameId = window.setTimeout(poll, 5);
+        return;
+      }
+    } catch {
+      // Fallback to paced timer
     }
+    this.frameId = window.setTimeout(cb, 80);
   }
 
   public requestRender() {
-    if (this.disposed) return;
+    if (this.disposed || this.contextLost) return;
     if (this.renderBusy) {
       this.renderDirty = true;
       return;
@@ -874,96 +1067,120 @@ export class TetCardScene {
   }
 
   private renderFrame() {
-    if (this.disposed) return;
+    if (this.disposed || this.contextLost) {
+      this.renderBusy = false;
+      return;
+    }
     this.renderDirty = false;
 
-    const now = performance.now();
-    const rawDt = Math.max(0.001, Math.min((now - this.lastTickTime) / 1000, 0.06));
-    this.lastTickTime = now;
-    this.elapsedTime += rawDt;
+    let needsNextFrame = false;
 
-    // 1. Smoothly damp card open progress (crisp snap when settled so closing never lingers)
-    const prevOpen = this.currentOpenProgress;
-    const diff = Math.abs(this.targetOpenProgress - this.currentOpenProgress);
-    if (diff > 0.003) {
-      this.currentOpenProgress = dampValue(
-        this.currentOpenProgress,
-        this.targetOpenProgress,
-        this.isSoftwareGl ? 10 : 6.6,
-        rawDt,
-      );
-      this.openVelocity = (this.currentOpenProgress - prevOpen) / rawDt;
-    } else {
-      this.currentOpenProgress = this.targetOpenProgress;
-      this.openVelocity = dampValue(this.openVelocity, 0, 14, rawDt);
-    }
+    try {
+      const gl = this.renderer.getContext();
+      if (gl && typeof gl.isContextLost === 'function' && gl.isContextLost()) {
+        this.contextLost = true;
+        this.renderBusy = false;
+        this.callbacks.onWebGLContextLost?.();
+        return;
+      }
 
-    const roundedPct = Math.round(this.currentOpenProgress * 100);
-    if (roundedPct !== this.lastReportedOpen) {
-      this.lastReportedOpen = roundedPct;
-      this.container.dataset.openProgress = String(roundedPct);
-      this.callbacks.onOpenProgressChange?.(this.currentOpenProgress, this.targetOpenProgress >= 0.5);
-    }
+      const now = performance.now();
+      const rawDt = Math.max(0.001, Math.min((now - this.lastTickTime) / 1000, 0.06));
+      this.lastTickTime = now;
+      this.elapsedTime += rawDt;
 
-    // 2. Smooth scripted camera transitions (yields immediately to user drag)
-    let cameraMoving = false;
-    if (this.cameraTransitionActive) {
-      const k = this.isSoftwareGl ? 11 : 6.5;
-      this.camera.position.x = dampValue(this.camera.position.x, this.targetCameraPos.x, k, rawDt);
-      this.camera.position.y = dampValue(this.camera.position.y, this.targetCameraPos.y, k, rawDt);
-      this.camera.position.z = dampValue(this.camera.position.z, this.targetCameraPos.z, k, rawDt);
-
-      this.controls.target.x = dampValue(this.controls.target.x, this.targetControlsTarget.x, k, rawDt);
-      this.controls.target.y = dampValue(this.controls.target.y, this.targetControlsTarget.y, k, rawDt);
-      this.controls.target.z = dampValue(this.controls.target.z, this.targetControlsTarget.z, k, rawDt);
-
-      const posDist = _scratchVecA.copy(this.camera.position).distanceTo(this.targetCameraPos);
-      const tgtDist = _scratchVecB.copy(this.controls.target).distanceTo(this.targetControlsTarget);
-      if (posDist < 0.015 && tgtDist < 0.015) {
-        this.camera.position.copy(this.targetCameraPos);
-        this.controls.target.copy(this.targetControlsTarget);
-        this.cameraTransitionActive = false;
+      // 1. Smoothly damp card open progress (crisp snap when settled so closing never lingers)
+      const prevOpen = this.currentOpenProgress;
+      const diff = Math.abs(this.targetOpenProgress - this.currentOpenProgress);
+      if (diff > 0.003) {
+        this.currentOpenProgress = dampValue(
+          this.currentOpenProgress,
+          this.targetOpenProgress,
+          this.isSoftwareGl ? 10 : 6.6,
+          rawDt,
+        );
+        this.openVelocity = (this.currentOpenProgress - prevOpen) / rawDt;
       } else {
-        cameraMoving = true;
+        this.currentOpenProgress = this.targetOpenProgress;
+        this.openVelocity = dampValue(this.openVelocity, 0, 14, rawDt);
       }
-    }
 
-    // 3. Update holographic shader uniforms & kinematics
-    for (const u of this.holoUniformSets) {
-      u.uTime.value = this.elapsedTime;
-    }
-    for (const u of this.banknoteUniformSets) {
-      u.uTime.value = this.elapsedTime;
-    }
-
-    // Apply deferred resize right before draw so WebGL canvas is never cleared blank
-    if (this.pendingWidth !== this.lastWidth || this.pendingHeight !== this.lastHeight) {
-      const prevAspect = this.lastHeight > 0 ? this.lastWidth / this.lastHeight : 1;
-      this.lastWidth = this.pendingWidth;
-      this.lastHeight = this.pendingHeight;
-      const nextAspect = this.lastWidth / this.lastHeight;
-      this.camera.aspect = nextAspect;
-      this.camera.updateProjectionMatrix();
-      this.renderer.setSize(this.lastWidth, this.lastHeight);
-      if (Math.abs(nextAspect - prevAspect) > 0.15) {
-        this.animateCameraTo(this.currentPreset);
+      const roundedPct = Math.round(this.currentOpenProgress * 100);
+      if (roundedPct !== this.lastReportedOpen) {
+        this.lastReportedOpen = roundedPct;
+        this.container.dataset.openProgress = String(roundedPct);
+        this.callbacks.onOpenProgressChange?.(this.currentOpenProgress, this.targetOpenProgress >= 0.5);
       }
+
+      // 2. Smooth scripted camera transitions (yields immediately to user drag)
+      let cameraMoving = false;
+      if (this.cameraTransitionActive) {
+        const k = this.isSoftwareGl ? 11 : 6.5;
+        this.camera.position.x = dampValue(this.camera.position.x, this.targetCameraPos.x, k, rawDt);
+        this.camera.position.y = dampValue(this.camera.position.y, this.targetCameraPos.y, k, rawDt);
+        this.camera.position.z = dampValue(this.camera.position.z, this.targetCameraPos.z, k, rawDt);
+
+        this.controls.target.x = dampValue(this.controls.target.x, this.targetControlsTarget.x, k, rawDt);
+        this.controls.target.y = dampValue(this.controls.target.y, this.targetControlsTarget.y, k, rawDt);
+        this.controls.target.z = dampValue(this.controls.target.z, this.targetControlsTarget.z, k, rawDt);
+
+        const posDist = _scratchVecA.copy(this.camera.position).distanceTo(this.targetCameraPos);
+        const tgtDist = _scratchVecB.copy(this.controls.target).distanceTo(this.targetControlsTarget);
+        if (posDist < 0.015 && tgtDist < 0.015) {
+          this.camera.position.copy(this.targetCameraPos);
+          this.controls.target.copy(this.targetControlsTarget);
+          this.cameraTransitionActive = false;
+        } else {
+          cameraMoving = true;
+        }
+      }
+
+      // 3. Update holographic shader uniforms & kinematics
+      for (const u of this.holoUniformSets) {
+        u.uTime.value = this.elapsedTime;
+      }
+      for (const u of this.banknoteUniformSets) {
+        u.uTime.value = this.elapsedTime;
+      }
+
+      // Apply deferred resize right before draw so WebGL canvas is never cleared blank
+      if (
+        this.pendingWidth >= 2 &&
+        this.pendingHeight >= 2 &&
+        (this.pendingWidth !== this.lastWidth || this.pendingHeight !== this.lastHeight)
+      ) {
+        const prevAspect = this.lastHeight > 0 ? this.lastWidth / this.lastHeight : 1;
+        this.lastWidth = this.pendingWidth;
+        this.lastHeight = this.pendingHeight;
+        const nextAspect = this.lastWidth / this.lastHeight;
+        this.camera.aspect = nextAspect;
+        this.camera.updateProjectionMatrix();
+        this.renderer.setSize(this.lastWidth, this.lastHeight);
+        if (Math.abs(nextAspect - prevAspect) > 0.15) {
+          this.animateCameraTo(this.currentPreset);
+        }
+      }
+
+      this.applyKinematics(this.currentOpenProgress, this.openVelocity, this.elapsedTime);
+      this.suppressControlChange = true;
+      this.controls.update();
+      this.suppressControlChange = false;
+
+      // 4. Draw frame
+      this.renderer.render(this.scene, this.camera);
+
+      const transitionActive = diff > 0.001 || Math.abs(this.openVelocity) > 0.01 || cameraMoving;
+      needsNextFrame = !this.isSoftwareGl || transitionActive;
+    } catch {
+      // Never allow an unexpected frame error to permanently wedge renderBusy = true
+      this.suppressControlChange = false;
+      this.renderBusy = false;
+      return;
     }
-
-    this.applyKinematics(this.currentOpenProgress, this.openVelocity, this.elapsedTime);
-    this.suppressControlChange = true;
-    this.controls.update();
-    this.suppressControlChange = false;
-
-    // 4. Draw frame
-    this.renderer.render(this.scene, this.camera);
-
-    const transitionActive = diff > 0.001 || Math.abs(this.openVelocity) > 0.01 || cameraMoving;
-    const needsNextFrame = !this.isSoftwareGl || transitionActive;
 
     const done = () => {
       this.renderBusy = false;
-      if (this.disposed) return;
+      if (this.disposed || this.contextLost) return;
       if (this.renderDirty || needsNextFrame) {
         this.requestRender();
       }
@@ -980,6 +1197,10 @@ export class TetCardScene {
     this.disposed = true;
     cancelAnimationFrame(this.frameId);
     clearTimeout(this.frameId);
+    if (this.mountSyncRafId) {
+      cancelAnimationFrame(this.mountSyncRafId);
+      this.mountSyncRafId = 0;
+    }
 
     const dom = this.renderer.domElement;
     dom.removeEventListener('pointerdown', this.handlePointerDown);
@@ -987,12 +1208,16 @@ export class TetCardScene {
     dom.removeEventListener('webglcontextlost', this.handleContextLost);
     dom.removeEventListener('webglcontextrestored', this.handleContextRestored);
     window.removeEventListener('resize', this.handleResize);
+    window.removeEventListener('orientationchange', this.handleResize);
+    window.removeEventListener('pageshow', this.handlePageResume);
+    document.removeEventListener('visibilitychange', this.handleVisibilityChange);
     this.resizeObserver?.disconnect();
 
     this.controls.dispose();
     this.sharedTextures.dispose();
     this.banknoteTextureCache.forEach((texSet) => texSet.dispose());
     this.banknoteTextureCache.clear();
+    this.sharedBanknoteMaps.dispose();
     this.cardTextures.dispose();
     this.sculptedHand.dispose();
     this.pmremEnvTex?.dispose();

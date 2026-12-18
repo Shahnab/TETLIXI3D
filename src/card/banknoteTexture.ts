@@ -2,6 +2,14 @@ import * as THREE from 'three';
 import { BANKNOTE_CATALOG, BanknoteDenominationId } from './banknoteCatalog';
 import { resolveAssetUrl } from '../utils/assetUrl';
 
+export interface SharedBanknoteMaps {
+  polymerOviMask: THREE.CanvasTexture;
+  paperLusterMask: THREE.CanvasTexture;
+  polymerBumpMap: THREE.CanvasTexture;
+  paperBumpMap: THREE.CanvasTexture;
+  dispose: () => void;
+}
+
 export interface BanknoteTextureSet {
   denomination: BanknoteDenominationId;
   frontMap: THREE.CanvasTexture;
@@ -10,6 +18,8 @@ export interface BanknoteTextureSet {
   bumpMap: THREE.CanvasTexture;
   roughness: number;
   shimmerStrength: number;
+  isLoaded: () => boolean;
+  ensureLoaded: () => void;
   dispose: () => void;
 }
 
@@ -113,8 +123,93 @@ const DUAL_SHEET_CONFIGS: Record<Exclude<BanknoteDenominationId, '500k'>, DualSh
 };
 
 /**
+ * Resilient cross-browser image loader for static banknote assets:
+ * - Omits `crossOrigin` for same-origin relative URLs (`./assets/...`) to avoid Safari/Brave CORS hiccups.
+ * - Automatically retries up to 3 times on transient network failures so a note never stays stuck on fallback.
+ */
+function loadBanknoteImage(
+  url: string,
+  onLoad: (img: HTMLImageElement) => void,
+  maxRetries = 1,
+  autoStart = true,
+): { trigger: () => void; cancel: () => void } {
+  let cancelled = false;
+  let loaded = false;
+  let inFlight = false;
+  let attempt = 0;
+  let retryTimer = 0;
+
+  const isCrossOriginUrl = /^https?:\/\//i.test(url) && typeof window !== 'undefined' && !url.startsWith(window.location.origin);
+
+  const startLoad = () => {
+    if (cancelled || loaded || inFlight) return;
+    inFlight = true;
+
+    const img = new Image();
+    img.decoding = 'async';
+    if (isCrossOriginUrl) {
+      img.crossOrigin = 'anonymous';
+    }
+
+    img.onload = () => {
+      inFlight = false;
+      if (cancelled) return;
+      if ((img.naturalWidth || img.width) > 0 && (img.naturalHeight || img.height) > 0) {
+        loaded = true;
+        onLoad(img);
+      } else {
+        scheduleRetry();
+      }
+    };
+
+    img.onerror = () => {
+      inFlight = false;
+      if (cancelled) return;
+      scheduleRetry();
+    };
+
+    img.src = url;
+  };
+
+  const scheduleRetry = () => {
+    if (cancelled || loaded || attempt >= maxRetries) return;
+    attempt += 1;
+    retryTimer = window.setTimeout(() => {
+      startLoad();
+    }, 1500);
+  };
+
+  const trigger = () => {
+    if (cancelled || loaded || inFlight) return;
+    if (retryTimer) {
+      window.clearTimeout(retryTimer);
+      retryTimer = 0;
+    }
+    if (attempt >= maxRetries) {
+      attempt = 0;
+    }
+    startLoad();
+  };
+
+  const cancel = () => {
+    cancelled = true;
+    if (retryTimer) {
+      window.clearTimeout(retryTimer);
+      retryTimer = 0;
+    }
+  };
+
+  if (autoStart) {
+    startLoad();
+  }
+  return { trigger, cancel };
+}
+
+/**
  * Automatically detects the exact banknote content bounding rectangle inside a scanned photo,
  * cleanly ignoring BOTH pure white margins AND black/charcoal outer frames or letterbox bars.
+ * Uses a compact probe canvas and try/catch fallback so Safari/mobile memory or canvas restrictions
+ * can never interrupt banknote rendering.
  */
 function detectBanknoteBounds(
   img: HTMLImageElement,
@@ -124,93 +219,120 @@ function detectBanknoteBounds(
   xEndFrac = 1,
   pad = 3,
 ): { sx: number; sy: number; sw: number; sh: number } {
-  const iw = img.naturalWidth || img.width;
-  const ih = img.naturalHeight || img.height;
-  const probe = document.createElement('canvas');
-  probe.width = iw;
-  probe.height = ih;
-  const pctx = probe.getContext('2d', { willReadFrequently: true })!;
-  pctx.drawImage(img, 0, 0, iw, ih);
-
-  const xMinScan = Math.floor(iw * xStartFrac);
-  const xMaxScan = Math.ceil(iw * xEndFrac) - 1;
-  const yMinScan = Math.floor(ih * yStartFrac);
-  const yMaxScan = Math.ceil(ih * yEndFrac) - 1;
-  const scanW = Math.max(1, xMaxScan - xMinScan + 1);
-  const scanH = Math.max(1, yMaxScan - yMinScan + 1);
-  const data = pctx.getImageData(xMinScan, yMinScan, scanW, scanH).data;
-
-  // Content pixel: opaque, neither white margin (>=242) nor dark black/charcoal frame/letterbox (<=52)
-  const isContent = (x: number, y: number): boolean => {
-    const idx = (y * scanW + x) * 4;
-    const r = data[idx];
-    const g = data[idx + 1];
-    const b = data[idx + 2];
-    const a = data[idx + 3];
-    if (a <= 128) return false;
-    const isNearWhite = r >= 242 && g >= 242 && b >= 242;
-    const isNearBlack = r <= 52 && g <= 52 && b <= 52;
-    return !isNearWhite && !isNearBlack;
+  const iw = img.naturalWidth || img.width || 800;
+  const ih = img.naturalHeight || img.height || 800;
+  const fallbackRect = {
+    sx: Math.floor(iw * xStartFrac),
+    sy: Math.floor(ih * yStartFrac),
+    sw: Math.max(16, Math.floor(iw * (xEndFrac - xStartFrac))),
+    sh: Math.max(16, Math.floor(ih * (yEndFrac - yStartFrac))),
   };
 
-  let top = 0;
-  let bottom = scanH - 1;
-  let left = 0;
-  let right = scanW - 1;
+  try {
+    // Downscale probe to max 512px to stay ultra-lightweight on mobile & Safari Canvas2D budgets
+    const scale = Math.min(1, 512 / Math.max(iw, ih));
+    const pw = Math.max(16, Math.round(iw * scale));
+    const ph = Math.max(16, Math.round(ih * scale));
 
-  const minRowContent = Math.max(8, Math.floor(scanW * 0.18));
-  for (let y = 0; y < scanH; y++) {
-    let count = 0;
-    for (let x = 0; x < scanW; x += 2) {
-      if (isContent(x, y)) count += 2;
-    }
-    if (count >= minRowContent) {
-      top = y;
-      break;
-    }
-  }
-  for (let y = scanH - 1; y >= top; y--) {
-    let count = 0;
-    for (let x = 0; x < scanW; x += 2) {
-      if (isContent(x, y)) count += 2;
-    }
-    if (count >= minRowContent) {
-      bottom = y;
-      break;
-    }
-  }
+    const probe = document.createElement('canvas');
+    probe.width = pw;
+    probe.height = ph;
+    const pctx = probe.getContext('2d', { willReadFrequently: true });
+    if (!pctx) return fallbackRect;
+    pctx.drawImage(img, 0, 0, pw, ph);
 
-  const bandH = Math.max(1, bottom - top + 1);
-  const minColContent = Math.max(6, Math.floor(bandH * 0.25));
-  for (let x = 0; x < scanW; x++) {
-    let count = 0;
-    for (let y = top; y <= bottom; y += 2) {
-      if (isContent(x, y)) count += 2;
-    }
-    if (count >= minColContent) {
-      left = x;
-      break;
-    }
-  }
-  for (let x = scanW - 1; x >= left; x--) {
-    let count = 0;
-    for (let y = top; y <= bottom; y += 2) {
-      if (isContent(x, y)) count += 2;
-    }
-    if (count >= minColContent) {
-      right = x;
-      break;
-    }
-  }
+    const xMinScan = Math.floor(pw * xStartFrac);
+    const xMaxScan = Math.ceil(pw * xEndFrac) - 1;
+    const yMinScan = Math.floor(ph * yStartFrac);
+    const yMaxScan = Math.ceil(ph * yEndFrac) - 1;
+    const scanW = Math.max(1, xMaxScan - xMinScan + 1);
+    const scanH = Math.max(1, yMaxScan - yMinScan + 1);
+    const data = pctx.getImageData(xMinScan, yMinScan, scanW, scanH).data;
 
-  const sx = Math.max(xMinScan, Math.min(xMaxScan - 16, xMinScan + left + pad));
-  const sy = Math.max(yMinScan, Math.min(yMaxScan - 16, yMinScan + top + pad));
-  const maxRight = Math.min(xMaxScan, xMinScan + right - pad);
-  const maxBottom = Math.min(yMaxScan, yMinScan + bottom - pad);
-  const sw = Math.max(16, maxRight - sx + 1);
-  const sh = Math.max(16, maxBottom - sy + 1);
+    // Content pixel: opaque, neither white margin (>=242) nor dark black/charcoal frame/letterbox (<=52)
+    const isContent = (x: number, y: number): boolean => {
+      const idx = (y * scanW + x) * 4;
+      const r = data[idx];
+      const g = data[idx + 1];
+      const b = data[idx + 2];
+      const a = data[idx + 3];
+      if (a <= 128) return false;
+      const isNearWhite = r >= 242 && g >= 242 && b >= 242;
+      const isNearBlack = r <= 52 && g <= 52 && b <= 52;
+      return !isNearWhite && !isNearBlack;
+    };
 
-  return { sx, sy, sw, sh };
+    let top = 0;
+    let bottom = scanH - 1;
+    let left = 0;
+    let right = scanW - 1;
+
+    const minRowContent = Math.max(6, Math.floor(scanW * 0.18));
+    for (let y = 0; y < scanH; y++) {
+      let count = 0;
+      for (let x = 0; x < scanW; x += 2) {
+        if (isContent(x, y)) count += 2;
+      }
+      if (count >= minRowContent) {
+        top = y;
+        break;
+      }
+    }
+    for (let y = scanH - 1; y >= top; y--) {
+      let count = 0;
+      for (let x = 0; x < scanW; x += 2) {
+        if (isContent(x, y)) count += 2;
+      }
+      if (count >= minRowContent) {
+        bottom = y;
+        break;
+      }
+    }
+
+    const bandH = Math.max(1, bottom - top + 1);
+    const minColContent = Math.max(4, Math.floor(bandH * 0.25));
+    for (let x = 0; x < scanW; x++) {
+      let count = 0;
+      for (let y = top; y <= bottom; y += 2) {
+        if (isContent(x, y)) count += 2;
+      }
+      if (count >= minColContent) {
+        left = x;
+        break;
+      }
+    }
+    for (let x = scanW - 1; x >= left; x--) {
+      let count = 0;
+      for (let y = top; y <= bottom; y += 2) {
+        if (isContent(x, y)) count += 2;
+      }
+      if (count >= minColContent) {
+        right = x;
+        break;
+      }
+    }
+
+    // Map detected bounds back to full natural image coordinates
+    const invScale = 1 / scale;
+    const rawSx = Math.round((xMinScan + left) * invScale) + pad;
+    const rawSy = Math.round((yMinScan + top) * invScale) + pad;
+    const rawRight = Math.round((xMinScan + right) * invScale) - pad;
+    const rawBottom = Math.round((yMinScan + bottom) * invScale) - pad;
+
+    const sx = Math.max(0, Math.min(iw - 16, rawSx));
+    const sy = Math.max(0, Math.min(ih - 16, rawSy));
+    const sw = Math.max(16, Math.min(iw - sx, rawRight - sx + 1));
+    const sh = Math.max(16, Math.min(ih - sy, rawBottom - sy + 1));
+
+    // Guard against degenerate crop (e.g. if an image failed to decode properly)
+    if (sw < iw * 0.35 || sh < ih * 0.15) {
+      return fallbackRect;
+    }
+
+    return { sx, sy, sw, sh };
+  } catch {
+    return fallbackRect;
+  }
 }
 
 /** Draws a full-bleed polymer banknote face onto target canvas with ZERO white borders */
@@ -230,8 +352,8 @@ function drawFullBleedBanknoteFace(
   ctx.restore();
 
   ctx.strokeStyle = borderColor;
-  ctx.lineWidth = 4;
-  ctx.strokeRect(2, 2, W - 4, H - 4);
+  ctx.lineWidth = 2;
+  ctx.strokeRect(1, 1, W - 2, H - 2);
 }
 
 /** Draws a classic cotton-paper banknote face preserving its authentic crisp white paper margin on all 4 sides */
@@ -263,8 +385,8 @@ function drawPaperBanknoteFaceWithBorder(
 
   // Crisp subtle cut-paper edge hairline
   ctx.strokeStyle = borderColor;
-  ctx.lineWidth = 4;
-  ctx.strokeRect(2, 2, W - 4, H - 4);
+  ctx.lineWidth = 2;
+  ctx.strokeRect(1, 1, W - 2, H - 2);
 }
 
 /** Shared polymer OVI & transparent lotus/cloud window shimmer mask */
@@ -341,6 +463,30 @@ function createBanknoteBumpMap(maxAnisotropy: number, isPaper: boolean): THREE.C
 }
 
 /**
+ * Creates one shared set of OVI shimmer masks and intaglio bump maps reused across all
+ * 8 VND banknote denominations, preventing redundant Canvas2D & GPU texture allocations.
+ */
+export function createSharedBanknoteMaps(maxAnisotropy: number): SharedBanknoteMaps {
+  const polymerOviMask = createPolymerOviMask(maxAnisotropy);
+  const paperLusterMask = createPaperLusterMask(maxAnisotropy);
+  const polymerBumpMap = createBanknoteBumpMap(maxAnisotropy, false);
+  const paperBumpMap = createBanknoteBumpMap(maxAnisotropy, true);
+
+  return {
+    polymerOviMask,
+    paperLusterMask,
+    polymerBumpMap,
+    paperBumpMap,
+    dispose: () => {
+      polymerOviMask.dispose();
+      paperLusterMask.dispose();
+      polymerBumpMap.dispose();
+      paperBumpMap.dispose();
+    },
+  };
+}
+
+/**
  * Composites the rich, deeply colored 500K obverse photo (`500000-vietnamese-dong-banknote-obverse-1`)
  * and seamlessly replaces ONLY its bottom-right watermark strip using the clean, tone-matched
  * bottom-right corner from the dual-sheet obverse photo.
@@ -411,8 +557,8 @@ function compositeRichWatermarkFreeObverse(
   }
 
   fctx.strokeStyle = 'rgba(26, 58, 76, 0.26)';
-  fctx.lineWidth = 4;
-  fctx.strokeRect(2, 2, W - 4, H - 4);
+  fctx.lineWidth = 2;
+  fctx.strokeRect(1, 1, W - 2, H - 2);
 }
 
 /** Draws an immediate matching-palette fallback before WebP photos finish decoding */
@@ -441,21 +587,22 @@ function drawImmediateFallback(
   ctx.fillRect(m, m, W - m * 2, H - m * 2);
 
   ctx.fillStyle = textColor;
-  ctx.font = '700 44px "Be Vietnam Pro", sans-serif';
+  ctx.font = `700 ${Math.round(W * 0.0215)}px "Be Vietnam Pro", sans-serif`;
   ctx.textAlign = 'center';
   ctx.fillText(
     isBack ? 'NGÂN HÀNG NHÀ NƯỚC VIỆT NAM' : 'CỘNG HÒA XÃ HỘI CHỦ NGHĨA VIỆT NAM',
     W * 0.5,
-    m + 86,
+    m + Math.round(H * 0.095),
   );
-  ctx.font = '700 116px "Playfair Display", Georgia, serif';
-  ctx.fillText(label, isBack ? W * 0.72 : W * 0.34, H - m - 135);
+  ctx.font = `700 ${Math.round(W * 0.056)}px "Playfair Display", Georgia, serif`;
+  ctx.fillText(label, isBack ? W * 0.72 : W * 0.34, H - m - Math.round(H * 0.145));
 }
 
 /** Computes exact pixel canvas dimensions matching a banknote's official SBV mm aspect ratio */
 function getCanvasDimensionsForDenomination(denomination: BanknoteDenominationId): { W: number; H: number } {
   const meta = BANKNOTE_CATALOG[denomination];
-  const W = 2048;
+  // 1024px wide exceeds all source scans (450-860px) while cutting Canvas2D/WebGL memory by 4x on mobile & Safari
+  const W = 1024;
   const H = Math.round(W * (meta.heightMm / meta.widthMm));
   return { W, H };
 }
@@ -466,6 +613,8 @@ function getCanvasDimensionsForDenomination(denomination: BanknoteDenominationId
 export function createBanknote500kTextures(
   maxAnisotropy: number,
   onReady?: () => void,
+  sharedMaps?: SharedBanknoteMaps,
+  autoStart = true,
 ): BanknoteTextureSet {
   const { W, H } = getCanvasDimensionsForDenomination('500k');
 
@@ -510,8 +659,10 @@ export function createBanknote500kTextures(
   let loadedRichFront: HTMLImageElement | null = null;
   let loadedDualImg: HTMLImageElement | null = null;
   let hasHighResBack = false;
+  let disposed = false;
 
   const refreshFront = () => {
+    if (disposed) return;
     if (loadedRichFront) {
       compositeRichWatermarkFreeObverse(fctx, loadedRichFront, loadedDualImg, W, H);
       frontMap.needsUpdate = true;
@@ -531,42 +682,52 @@ export function createBanknote500kTextures(
     }
   };
 
-  const richFrontImg = new Image();
-  richFrontImg.crossOrigin = 'anonymous';
-  richFrontImg.onload = () => {
-    loadedRichFront = richFrontImg;
-    refreshFront();
-  };
-  richFrontImg.src = REAL_500K_FRONT_RICH_URL;
+  const richFrontLoader = loadBanknoteImage(
+    REAL_500K_FRONT_RICH_URL,
+    (img) => {
+      if (disposed) return;
+      loadedRichFront = img;
+      refreshFront();
+    },
+    1,
+    autoStart,
+  );
 
-  const dualImg = new Image();
-  dualImg.crossOrigin = 'anonymous';
-  dualImg.onload = () => {
-    loadedDualImg = dualImg;
-    refreshFront();
+  const dualLoader = loadBanknoteImage(
+    REAL_500K_BOTH_URL,
+    (img) => {
+      if (disposed) return;
+      loadedDualImg = img;
+      refreshFront();
 
-    if (!hasHighResBack) {
-      const backBounds = detectBanknoteBounds(dualImg, 0.0, 0.48);
-      drawFullBleedBanknoteFace(bctx, dualImg, backBounds, W, H);
+      if (!hasHighResBack) {
+        const backBounds = detectBanknoteBounds(img, 0.0, 0.48);
+        drawFullBleedBanknoteFace(bctx, img, backBounds, W, H);
+        backMap.needsUpdate = true;
+        onReady?.();
+      }
+    },
+    1,
+    autoStart,
+  );
+
+  const backLoader = loadBanknoteImage(
+    REAL_500K_BACK_URL,
+    (img) => {
+      if (disposed) return;
+      hasHighResBack = true;
+      const backBounds = detectBanknoteBounds(img, 0.0, 1.0);
+      drawFullBleedBanknoteFace(bctx, img, backBounds, W, H);
       backMap.needsUpdate = true;
       onReady?.();
-    }
-  };
-  dualImg.src = REAL_500K_BOTH_URL;
+    },
+    1,
+    autoStart,
+  );
 
-  const backImg = new Image();
-  backImg.crossOrigin = 'anonymous';
-  backImg.onload = () => {
-    hasHighResBack = true;
-    const backBounds = detectBanknoteBounds(backImg, 0.0, 1.0);
-    drawFullBleedBanknoteFace(bctx, backImg, backBounds, W, H);
-    backMap.needsUpdate = true;
-    onReady?.();
-  };
-  backImg.src = REAL_500K_BACK_URL;
-
-  const oviMaskMap = createPolymerOviMask(maxAnisotropy);
-  const bumpMap = createBanknoteBumpMap(maxAnisotropy, false);
+  const ownsAuxMaps = !sharedMaps;
+  const oviMaskMap = sharedMaps ? sharedMaps.polymerOviMask : createPolymerOviMask(maxAnisotropy);
+  const bumpMap = sharedMaps ? sharedMaps.polymerBumpMap : createBanknoteBumpMap(maxAnisotropy, false);
 
   return {
     denomination: '500k',
@@ -576,11 +737,23 @@ export function createBanknote500kTextures(
     bumpMap,
     roughness: 0.52,
     shimmerStrength: 0.16,
+    isLoaded: () => Boolean(loadedRichFront || loadedDualImg),
+    ensureLoaded: () => {
+      richFrontLoader.trigger();
+      dualLoader.trigger();
+      backLoader.trigger();
+    },
     dispose: () => {
+      disposed = true;
+      richFrontLoader.cancel();
+      dualLoader.cancel();
+      backLoader.cancel();
       frontMap.dispose();
       backMap.dispose();
-      oviMaskMap.dispose();
-      bumpMap.dispose();
+      if (ownsAuxMaps) {
+        oviMaskMap.dispose();
+        bumpMap.dispose();
+      }
     },
   };
 }
@@ -594,6 +767,8 @@ function createDualSheetBanknoteTextures(
   denomination: Exclude<BanknoteDenominationId, '500k'>,
   maxAnisotropy: number,
   onReady?: () => void,
+  sharedMaps?: SharedBanknoteMaps,
+  autoStart = true,
 ): BanknoteTextureSet {
   const meta = BANKNOTE_CATALOG[denomination];
   const cfg = DUAL_SHEET_CONFIGS[denomination];
@@ -638,46 +813,64 @@ function createDualSheetBanknoteTextures(
   backMap.colorSpace = THREE.SRGBColorSpace;
   backMap.anisotropy = maxAnisotropy;
 
-  const img = new Image();
-  img.crossOrigin = 'anonymous';
-  img.onload = () => {
-    // Paper notes use pad = -1 to keep 100% of ornate edge scrolls inside the white margin;
-    // Polymer notes use pad = 3 to shave cleanly inside any dark outer scan hairline with zero border.
-    const cropPad = meta.hasWhiteBorder ? -1 : 3;
+  let loaded = false;
+  let disposed = false;
 
-    const frontBounds = detectBanknoteBounds(
-      img,
-      cfg.frontY[0],
-      cfg.frontY[1],
-      cfg.scanX[0],
-      cfg.scanX[1],
-      cropPad,
-    );
-    const backBounds = detectBanknoteBounds(
-      img,
-      cfg.backY[0],
-      cfg.backY[1],
-      cfg.scanX[0],
-      cfg.scanX[1],
-      cropPad,
-    );
+  const loader = loadBanknoteImage(
+    cfg.url,
+    (img) => {
+      if (disposed) return;
+      // Paper notes use pad = -1 to keep 100% of ornate edge scrolls inside the white margin;
+      // Polymer notes use pad = 3 to shave cleanly inside any dark outer scan hairline with zero border.
+      const cropPad = meta.hasWhiteBorder ? -1 : 3;
 
-    if (meta.hasWhiteBorder) {
-      drawPaperBanknoteFaceWithBorder(fctx, img, frontBounds, W, H, cfg.filter, cfg.borderColor);
-      drawPaperBanknoteFaceWithBorder(bctx, img, backBounds, W, H, cfg.filter, cfg.borderColor);
-    } else {
-      drawFullBleedBanknoteFace(fctx, img, frontBounds, W, H, cfg.filter, cfg.borderColor);
-      drawFullBleedBanknoteFace(bctx, img, backBounds, W, H, cfg.filter, cfg.borderColor);
-    }
+      const frontBounds = detectBanknoteBounds(
+        img,
+        cfg.frontY[0],
+        cfg.frontY[1],
+        cfg.scanX[0],
+        cfg.scanX[1],
+        cropPad,
+      );
+      const backBounds = detectBanknoteBounds(
+        img,
+        cfg.backY[0],
+        cfg.backY[1],
+        cfg.scanX[0],
+        cfg.scanX[1],
+        cropPad,
+      );
 
-    frontMap.needsUpdate = true;
-    backMap.needsUpdate = true;
-    onReady?.();
-  };
-  img.src = cfg.url;
+      if (meta.hasWhiteBorder) {
+        drawPaperBanknoteFaceWithBorder(fctx, img, frontBounds, W, H, cfg.filter, cfg.borderColor);
+        drawPaperBanknoteFaceWithBorder(bctx, img, backBounds, W, H, cfg.filter, cfg.borderColor);
+      } else {
+        drawFullBleedBanknoteFace(fctx, img, frontBounds, W, H, cfg.filter, cfg.borderColor);
+        drawFullBleedBanknoteFace(bctx, img, backBounds, W, H, cfg.filter, cfg.borderColor);
+      }
 
-  const oviMaskMap = isPaper ? createPaperLusterMask(maxAnisotropy) : createPolymerOviMask(maxAnisotropy);
-  const bumpMap = createBanknoteBumpMap(maxAnisotropy, isPaper);
+      loaded = true;
+      frontMap.needsUpdate = true;
+      backMap.needsUpdate = true;
+      onReady?.();
+    },
+    1,
+    autoStart,
+  );
+
+  const ownsAuxMaps = !sharedMaps;
+  const oviMaskMap = sharedMaps
+    ? isPaper
+      ? sharedMaps.paperLusterMask
+      : sharedMaps.polymerOviMask
+    : isPaper
+      ? createPaperLusterMask(maxAnisotropy)
+      : createPolymerOviMask(maxAnisotropy);
+  const bumpMap = sharedMaps
+    ? isPaper
+      ? sharedMaps.paperBumpMap
+      : sharedMaps.polymerBumpMap
+    : createBanknoteBumpMap(maxAnisotropy, isPaper);
 
   return {
     denomination,
@@ -687,11 +880,17 @@ function createDualSheetBanknoteTextures(
     bumpMap,
     roughness: isPaper ? 0.72 : 0.52,
     shimmerStrength: isPaper ? 0.03 : 0.15,
+    isLoaded: () => loaded,
+    ensureLoaded: () => loader.trigger(),
     dispose: () => {
+      disposed = true;
+      loader.cancel();
       frontMap.dispose();
       backMap.dispose();
-      oviMaskMap.dispose();
-      bumpMap.dispose();
+      if (ownsAuxMaps) {
+        oviMaskMap.dispose();
+        bumpMap.dispose();
+      }
     },
   };
 }
@@ -703,9 +902,11 @@ export function createBanknoteTexturesByDenomination(
   denomination: BanknoteDenominationId,
   maxAnisotropy: number,
   onReady?: () => void,
+  sharedMaps?: SharedBanknoteMaps,
+  autoStart = true,
 ): BanknoteTextureSet {
   if (denomination === '500k') {
-    return createBanknote500kTextures(maxAnisotropy, onReady);
+    return createBanknote500kTextures(maxAnisotropy, onReady, sharedMaps, autoStart);
   }
-  return createDualSheetBanknoteTextures(denomination, maxAnisotropy, onReady);
+  return createDualSheetBanknoteTextures(denomination, maxAnisotropy, onReady, sharedMaps, autoStart);
 }

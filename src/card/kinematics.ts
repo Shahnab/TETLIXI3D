@@ -21,6 +21,23 @@ export const CARD_THICKNESS = 0.036;
 export const ARM_Y = 0.058;
 // Distance from center spine (x=0) seated precisely inside the girl's right Áo Dài shoulder joint
 export const SHOULDER_LOCAL_X = 0.70;
+// Default 3D vertical half-height of the tubular Áo Dài sleeve at the shoulder joint
+export const SHOULDER_RADIUS_Y = 0.232;
+
+export interface ArmRig {
+  /** World-space Y center of the character's shoulder socket on the card */
+  armY: number;
+  /** Distance from the center spine (x = 0) into the character's right shoulder seam */
+  shoulderLocalX: number;
+  /** Vertical half-height of the 3D tubular sleeve where it meets the shoulder */
+  shoulderRadiusY: number;
+}
+
+export const DEFAULT_ARM_RIG: ArmRig = {
+  armY: ARM_Y,
+  shoulderLocalX: SHOULDER_LOCAL_X,
+  shoulderRadiusY: SHOULDER_RADIUS_Y,
+};
 
 // Maximum opening angle (~168 deg so the opened card has realistic V-depth and catches studio light)
 export const MAX_OPEN_ANGLE = Math.PI * 0.935;
@@ -81,15 +98,18 @@ export function dampValue(current: number, target: number, lambda: number, dt: n
 /**
  * Computes the complete physical 3D state of the Vietnamese Tết pop-up card
  * given openProgress in [0, 1], optional angular velocity for paper flex,
- * and optional subtle offer-pulse phase in radians for gentle living buoyancy.
+ * optional subtle offer-pulse phase in radians, and optional per-character arm rig.
  */
 export function computeCardKinematics(
   rawOpenProgress: number,
   openVelocity = 0,
   offerPulse = 0,
+  armRig: ArmRig = DEFAULT_ARM_RIG,
 ): CardKinematics {
   const openProgress = clamp01(rawOpenProgress);
   const easedOpen = smoothstep(0, 1, openProgress);
+  const activeArmY = armRig.armY;
+  const activeShoulderX = armRig.shoulderLocalX;
 
   // Left cover swings around Y-axis at x = 0 from 0 to -MAX_OPEN_ANGLE
   const openAngle = easedOpen * MAX_OPEN_ANGLE;
@@ -102,8 +122,8 @@ export function computeCardKinematics(
   const cosA = Math.cos(coverRotationY);
   const sinA = Math.sin(coverRotationY);
   const shoulderLocalZ = -0.003;
-  const shoulderX = SHOULDER_LOCAL_X * cosA + shoulderLocalZ * sinA;
-  const shoulderZ = -SHOULDER_LOCAL_X * sinA + shoulderLocalZ * cosA + CARD_THICKNESS * 0.5;
+  const shoulderX = activeShoulderX * cosA + shoulderLocalZ * sinA;
+  const shoulderZ = -activeShoulderX * sinA + shoulderLocalZ * cosA + CARD_THICKNESS * 0.5;
 
   // Pop-up assembly stays strictly hidden until the front cover has swung past ~42 degrees (openProgress >= 0.26)
   // so opening OR closing the card NEVER allows the hand, sleeve, or 500K note to poke through the front cover!
@@ -120,7 +140,7 @@ export function computeCardKinematics(
 
   // Wrist emerges smoothly from tucked deep inside the spine fold horizontally aligned with her shoulder!
   const handX = 0.08 + 0.56 * Math.min(1.04, popFactor);
-  const handY = ARM_Y + 0.012 + 0.045 * Math.sin(clamp01(rawPop) * Math.PI) + idleOffer * 0.4;
+  const handY = activeArmY + 0.012 + 0.045 * Math.sin(clamp01(rawPop) * Math.PI) + idleOffer * 0.4;
   const handZ = 0.02 + 0.86 * popFactor + idleOffer;
 
   // Hand rotates from folded deep behind the opening cover smoothly outward to offer the 500K note
@@ -139,7 +159,7 @@ export function computeCardKinematics(
 
   const sleeveControl1: Vec3 = {
     x: shoulderX + spanX * 0.36,
-    y: ARM_Y + 0.008 * clamp01(rawPop),
+    y: activeArmY + 0.008 * clamp01(rawPop),
     z: shoulderZ + dz * 0.26,
   };
 
@@ -163,7 +183,7 @@ export function computeCardKinematics(
     cardCenterOffsetX,
     popVisibility,
     popFactor,
-    shoulderPos: { x: shoulderX, y: ARM_Y, z: Math.max(0.018, shoulderZ) },
+    shoulderPos: { x: shoulderX, y: activeArmY, z: Math.max(0.018, shoulderZ) },
     handPos: { x: handX, y: handY, z: handZ },
     handRotation: { x: handRotX, y: handRotY, z: handRotZ },
     handScale,
